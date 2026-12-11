@@ -9,6 +9,7 @@ import { buildTask } from '../tools/dsh-mcp/task-builder.mjs';
 import { TicketStore, conflicting, processAlive } from '../tools/dsh-mcp/ticket-store.mjs';
 import { root } from '../tools/dsh-mcp/task-runner.mjs';
 import { createDashboard } from '../tools/dsh-mcp/dashboard.mjs';
+import { randomUUID } from 'node:crypto';
 import { Client } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
 
@@ -182,6 +183,37 @@ test('localhost ticket APIs show attempts and deny foreign or stale mutations', 
     body: JSON.stringify({ assignment_id: assignment.assignment_id, ...acceptance }) };
   assert.equal((await fetch(url, options)).status, 200);
   assert.equal((await fetch(url, { ...options, headers: { ...options.headers, Origin: 'https://example.com' } })).status, 403);
+  const cancel = { ...options, body: JSON.stringify({ assignment_id: 'old-attempt', status: 'working' }) };
+  assert.equal((await fetch(`${base}/api/tickets/${ticket.id}/cancel`, cancel)).status, 400);
+});
+
+test('history searches beyond 200 runs, pages by submit time and reports storage paths', async t => {
+  const { store, directory, cleanup } = setup(t);
+  let first;
+  for (let index = 0; index <= 211; index++) {
+    const id = randomUUID(), file = path.join(directory, `${id}.jsonl`);
+    if (index === 0) first = id;
+    const at = new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ kind: 'submitted', run_id: id, at, task_id: `archive-${index}` }) + '\n');
+  }
+  store.submit(task({ task_id: 'sync-item' }), {}, 'cli');
+  const durable = store.submit(task({ task_id: 'durable-item' }));
+  store.submit(task({ task_id: 'worker', metadata: { delegated_by: 'dsh-controller', role: 'worker' } }));
+  const claimed = store.claim();
+  store.setRun(claimed.assignment_id, first);
+  const { server, listen } = createDashboard({ directory, port: 0 });
+  const address = await listen(), base = `http://127.0.0.1:${address.port}`;
+  cleanup.push(() => { server.closeAllConnections(); server.close(); });
+  const get = async route => (await fetch(base + route)).json();
+  const result = await get('/api/history?category=legacy&sort=oldest&page=5');
+  assert.deepEqual(result.counts, { all: 214, sync: 1, durable: 1, workflow: 1, legacy: 211 });
+  assert.equal(result.rows.length, 11);
+  assert.equal(result.rows[0].task_id, 'archive-201');
+  assert.equal((await get('/api/history?q=archive-1&sort=oldest')).rows[0].task_id, 'archive-1');
+  assert.equal((await get('/api/history?category=workflow')).rows[0].role, 'worker');
+  assert.equal((await get(`/api/runs/${first}`)).log_path, path.join(directory, `${first}.jsonl`));
+  assert.equal((await get(`/api/tickets/${durable.id}`)).store_path, path.join(directory, 'tickets.sqlite'));
+  finish(store, claimed);
 });
 
 test('MCP builds, submits durably, survives client disconnect and records independent acceptance', async t => {

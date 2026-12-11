@@ -5,10 +5,29 @@
   <header><div class="brand"><span class="brand-icon"><i data-lucide="workflow"></i></span><div><h1>DSH 任务中心</h1><span class="muted">Agent operations</span></div></div><div class="connection"><span id="connection-dot" class="dot"></span><span id="connection">连接中</span><button id="refresh" class="icon-button" title="刷新" aria-label="刷新"><i data-lucide="refresh-cw"></i></button></div></header>
   <main>
     <div id="executor" class="executor-status" role="status"></div>
+    <section class="workflows" aria-label="后台流程"><div class="list-toolbar"><h2>后台流程</h2><span id="controller" class="muted" role="status"></span></div><div id="workflows"></div></section>
     <section class="overview" aria-label="任务概况"><div><span>全部任务</span><strong id="total">0</strong></div><div><span>执行中</span><strong id="active">0</strong></div><div><span>待验收</span><strong id="pending">0</strong></div><div><span>失败</span><strong id="failed">0</strong></div></section>
     <section class="workspace">
-      <div class="task-list"><div class="list-toolbar"><h2>任务队列</h2><span id="count" class="muted">0 项</span></div><div class="filters"><label class="search"><i data-lucide="search"></i><input id="search" placeholder="搜索任务或目标" aria-label="搜索任务"></label><select id="filter" aria-label="筛选状态"><option value="all">全部状态</option><option value="active">执行中</option><option value="pending">待验收</option><option value="failed">失败</option><option value="passed">验收通过</option></select></div><div id="tasks"></div></div>
-      <section class="detail" id="detail" aria-label="任务详情"><div class="empty"><i data-lucide="inbox"></i><h2>暂无任务记录</h2></div></section>
+      <section class="task-list" aria-labelledby="queue-title">
+        <div class="list-toolbar"><h2 id="queue-title">任务队列</h2><span id="count" class="muted">0 项</span></div>
+        <div id="categories" class="categories" role="group" aria-label="任务类别">
+          <button type="button" data-category="all" aria-pressed="true">全部任务</button>
+          <button type="button" data-category="sync" aria-pressed="false">同步委托</button>
+          <button type="button" data-category="durable" aria-pressed="false">后台工单</button>
+          <button type="button" data-category="workflow" aria-pressed="false">流程子任务</button>
+          <button type="button" data-category="legacy" aria-pressed="false">历史直调</button>
+        </div>
+        <div class="filters">
+          <label class="search"><i data-lucide="search"></i><input id="search" placeholder="搜索任务或目标" aria-label="搜索任务"></label>
+          <select id="filter" aria-label="筛选状态"><option value="all">全部状态</option><option value="active">排队或执行中</option><option value="pending">待验收</option><option value="failed">失败或中断</option><option value="passed">验收通过</option><option value="canceled">已取消</option></select>
+          <select id="sort" aria-label="按提交时间排序" title="按提交时间排序"><option value="newest">最新在前</option><option value="oldest">最早在前</option></select>
+        </div>
+        <div id="tasks" role="region" aria-label="任务列表" tabindex="0"></div>
+        <nav class="pagination" aria-label="任务分页">
+          <button type="button" id="previous" disabled>上一页</button><span id="page" class="muted" aria-live="polite">1 / 1</span><button type="button" id="next" disabled>下一页</button>
+        </nav>
+      </section>
+      <section class="detail" id="detail" aria-label="任务详情" tabindex="0"><div class="empty"><i data-lucide="inbox"></i><h2>暂无任务记录</h2></div></section>
     </section>
   </main>
   <template id="detail-template"><div class="detail-header"><div><div id="run-label" class="eyebrow"></div><h2 id="task-title"></h2></div><span id="task-status" class="badge"></span></div><p id="objective" class="objective"></p><div class="handoff"><span id="caller"></span><i data-lucide="arrow-right"></i><span>DeepSeek Harness</span><i data-lucide="arrow-right"></i><span>结果验收</span></div><dl class="metadata" id="metadata"></dl><div id="ticket-controls"></div><div class="tabs" role="tablist"><button data-tab="timeline" class="selected" role="tab">执行记录</button><button data-tab="result" role="tab">返回结果</button><button data-tab="acceptance" role="tab">验收</button></div><div id="tab-content"></div></template>

@@ -1,41 +1,73 @@
 const $ = selector => document.querySelector(selector);
-const state = { runs: [], selected: null, run: null, tab: 'timeline', signature: null, busy: false, attempt: null };
+const state = { runs: [], selected: null, run: null, tab: 'timeline', signature: null, busy: false, attempt: null,
+  category: 'all', page: 1, pages: 1, history: null };
+let listSignature;
+let detailRequest = 0;
 const labels = { submitted: '排队中', working: '执行中', completed: '执行完成', failed: '失败', canceled: '已取消', pending: '待验收', passed: '验收通过' };
 labels.interrupted = '中断待检查';
 const time = value => new Date(value).toLocaleTimeString('zh-CN', { hour12: false });
 const date = value => new Date(value).toLocaleString('zh-CN', { hour12: false });
-const duration = run => run.duration_ms === null ? '—' : `${(run.duration_ms / 1000).toFixed(1)} s`;
+const duration = run => run.duration_ms == null ? '—' : `${(run.duration_ms / 1000).toFixed(1)} s`;
+const categoryLabels = { sync: '同步委托', durable: '后台工单', workflow: '流程子任务', legacy: '历史直调' };
 const icons = () => window.lucide?.createIcons();
 function node(tag, className, text) { const element = document.createElement(tag); if (className) element.className = className; if (text !== undefined) element.textContent = text; return element; }
 function badge(status) { return node('span', `badge ${status}`, labels[status] || status); }
-function matches(run) {
-  const query = $('#search').value.toLowerCase();
-  const filter = $('#filter').value;
-  return `${run.task_id} ${run.objective}`.toLowerCase().includes(query) &&
-    (filter === 'all' || filter === 'active' && ['submitted', 'working'].includes(run.status) ||
-     filter === 'pending' && run.status === 'completed' && run.acceptance.verdict === 'pending' ||
-     filter === 'failed' && (['failed', 'interrupted'].includes(run.status) || run.acceptance.verdict === 'failed') ||
-     filter === 'passed' && run.acceptance.verdict === 'passed');
+function chooseTask(id) {
+  if (state.selected === id) return;
+  state.selected = id;
+  state.attempt = null;
+  state.signature = null;
+  renderList();
+  void refreshDetail();
 }
-function renderList() {
-  $('#total').textContent = state.runs.length;
-  $('#active').textContent = state.runs.filter(run => ['working', 'submitted'].includes(run.status)).length;
-  $('#pending').textContent = state.runs.filter(run => run.status === 'completed' && run.acceptance.verdict === 'pending').length;
-  $('#failed').textContent = state.runs.filter(run => ['failed', 'interrupted'].includes(run.status) || run.acceptance.verdict === 'failed').length;
-  const filtered = state.runs.filter(matches);
-  $('#count').textContent = `${filtered.length} 项`;
-  $('#tasks').replaceChildren();
+function renderList(resetScroll = false) {
+  if (!state.history) return;
+  const { counts, overview, total } = state.history;
+  $('#total').textContent = counts.all;
+  for (const key of ['active', 'pending', 'failed']) $(`#${key}`).textContent = overview[key];
+  for (const button of $('#categories').querySelectorAll('button')) {
+    const category = button.dataset.category;
+    button.setAttribute('aria-pressed', String(category === state.category));
+    button.textContent = `${categoryLabels[category] || '全部任务'} ${counts[category]}`;
+  }
+  $('#previous').disabled = state.page <= 1;
+  $('#next').disabled = state.page >= state.pages;
+  $('#page').textContent = `${state.page} / ${state.pages}`;
+  const filtered = state.runs;
+  if (!state.selected && filtered.length) state.selected = filtered[0].run_id;
+  $('#count').textContent = `本页 ${filtered.length} / 共 ${total} 项`;
+  const tasks = $('#tasks');
+  if (resetScroll) tasks.scrollTop = 0;
+  const signature = JSON.stringify([state.selected, Boolean(counts.all), filtered.map(run =>
+    [run.run_id, run.task_id, run.status, run.at, run.duration_ms, run.objective, run.category, run.acceptance.verdict])]);
+  if (signature === listSignature) return;
+  listSignature = signature;
+  const topEdge = tasks.getBoundingClientRect().top;
+  const anchor = tasks.scrollTop > 0 ? Array.from(tasks.children).find(row => row.getBoundingClientRect().bottom > topEdge) : null;
+  const offset = anchor && anchor.getBoundingClientRect().top - topEdge;
+  const focused = document.activeElement?.dataset.runId;
+  const rows = document.createDocumentFragment();
   for (const run of filtered) {
     const button = node('button', `task-row${state.selected === run.run_id ? ' selected' : ''}`);
+    button.dataset.runId = run.run_id;
     const top = node('div', 'row-top');
-    top.append(node('span', 'task-id', run.task_id), badge(run.status));
+    const status = run.status === 'completed' ? run.acceptance.verdict : run.status;
+    top.append(node('span', 'task-id', run.task_id), badge(status));
     const bottom = node('div', 'row-bottom');
-    bottom.append(node('span', '', date(run.at)), node('span', '', duration(run)));
+    const category = run.role === 'planner' ? '流程规划' : run.role === 'worker' ? '流程执行' : categoryLabels[run.category];
+    bottom.append(node('span', '', Number.isFinite(Date.parse(run.at)) ? date(run.at) : '时间未知'),
+      node('span', '', category), node('span', '', duration(run)));
     button.append(top, node('p', 'task-desc', run.objective), bottom);
-    button.onclick = () => { state.selected = run.run_id; state.attempt = null; state.signature = null; renderList(); void refreshDetail(); };
-    $('#tasks').append(button);
+    button.onclick = () => chooseTask(run.run_id);
+    rows.append(button);
   }
-  if (!filtered.length) $('#tasks').append(node('div', 'no-results', state.runs.length ? '无匹配任务' : '暂无任务'));
+  if (!filtered.length) rows.append(node('div', 'no-results', counts.all ? '无匹配任务' : '暂无任务'));
+  tasks.replaceChildren(rows);
+  if (anchor?.dataset.runId) {
+    const replacement = tasks.querySelector(`[data-run-id="${CSS.escape(anchor.dataset.runId)}"]`);
+    if (replacement) tasks.scrollTop += replacement.getBoundingClientRect().top - topEdge - offset;
+  }
+  if (focused) tasks.querySelector(`[data-run-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 function eventText(event) {
   if (event.detail) return [({ assigned: '派工', interrupted: '执行中断', retry_requested: '重新排队', resolved: '已关闭', cancel_requested: '申请取消', finished: '执行结束', verification: '验收记录' })[event.kind] || event.kind,
@@ -100,6 +132,8 @@ function renderTab() {
 }
 async function refreshDetail() {
   if (!state.selected) return;
+  const request = ++detailRequest;
+  if (state.selected.startsWith('workflow:')) return refreshWorkflow(state.selected.slice(9), request);
   const isTicket = state.selected.startsWith('ticket:');
   const response = await fetch(isTicket ? `/api/tickets/${state.selected.slice(7)}` : `/api/runs/${state.selected}`);
   if (!response.ok) throw new Error('无法读取任务详情');
@@ -107,19 +141,25 @@ async function refreshDetail() {
   if (isTicket) {
     const ticket = run;
     const assignment = ticket.assignments.find(item => item.id === state.attempt) || ticket.assignments.at(-1);
-    const traced = assignment?.run_id ? await (await fetch(`/api/runs/${assignment.run_id}`)).json() : null;
+    const traceResponse = assignment?.run_id ? await fetch(`/api/runs/${assignment.run_id}`) : null;
+    const traced = traceResponse?.ok ? await traceResponse.json() : null;
     run = { ...ticket.task, ticket, assignment, run_id: state.selected, at: ticket.created_at,
       delegated_by: ticket.task.metadata?.delegated_by || 'caller', parent_task_id: ticket.task.metadata?.parent_task_id,
       status: ticket.status, acceptance: assignment?.acceptance || { verdict: 'pending' },
       result: assignment?.result, duration_ms: assignment?.result?.duration_ms ?? null,
-      trace_id: traced?.trace_id || '—', stale: assignment?.id !== ticket.current_assignment,
+      trace_id: traced?.trace_id || '—', log_path: traced?.log_path,
+      stale: (assignment?.id ?? null) !== ticket.current_assignment,
       events: [...ticket.events, ...(traced?.events || [])].sort((a, b) => a.at.localeCompare(b.at)) };
   }
+  if (request !== detailRequest) return;
   const signature = JSON.stringify([run.run_id, run.events.length, run.status, run.assignment?.id, run.acceptance]);
   state.run = run;
   if (signature === state.signature) return;
   state.signature = signature;
-  $('#detail').replaceChildren($('#detail-template').content.cloneNode(true));
+  const detail = $('#detail');
+  const scrollTop = detail.dataset.selection === state.selected ? detail.scrollTop : 0;
+  detail.dataset.selection = state.selected;
+  detail.replaceChildren($('#detail-template').content.cloneNode(true));
   $('#run-label').textContent = run.run_id;
   $('#task-title').textContent = run.task_id;
   $('#task-status').replaceWith(Object.assign(badge(run.status), { id: 'task-status' }));
@@ -128,9 +168,17 @@ async function refreshDetail() {
   for (const [key, value] of [['工作目录', run.working_directory], ['上级任务', run.parent_task_id || '—'], ['开始时间', date(run.at)], ['执行耗时', duration(run)], ['Trace ID', run.trace_id]]) {
     $('#metadata').append(node('dt', '', key), node('dd', '', value));
   }
+  $('#metadata').append(node('dt', '', '运行日志'), node('dd', 'log-path', run.log_path || '暂无单次运行日志'));
+  if (run.ticket?.store_path) $('#metadata').append(node('dt', '', '工单记录'), node('dd', 'log-path', run.ticket.store_path));
+  if (run.result?.error?.code === 'TIMEOUT') {
+    const last = run.events.findLast(event => event.kind === 'dsh_event' || event.kind === 'working');
+    const message = last ? `${date(last.at)} · ${eventText(last)[0]}` : '无可用事件';
+    $('#metadata').append(node('dt', '', '超时前事件'), node('dd', '', message));
+  }
   if (run.ticket) renderTicketControls(run);
   $('.tabs').querySelectorAll('button').forEach(button => { button.onclick = () => { state.tab = button.dataset.tab; renderTab(); }; });
   renderTab();
+  detail.scrollTop = scrollTop;
 }
 function renderTicketControls(run) {
   const target = $('#ticket-controls'), ticket = run.ticket;
@@ -140,6 +188,11 @@ function renderTicketControls(run) {
   if (run.assignment) attempts.value = run.assignment.id;
   attempts.onchange = () => { state.attempt = attempts.value; state.signature = null; void refreshDetail(); };
   attemptLabel.append(attempts); target.append(attemptLabel);
+  if (run.stale) {
+    target.append(node('p', 'muted', '历史派工仅供查看。切换到最新派工后可操作。'));
+    return;
+  }
+  const assignmentId = run.assignment?.id ?? null;
   const actions = node('div', 'verification-actions'), error = node('p', 'error');
   async function action(name, body = {}) {
     try {
@@ -152,40 +205,158 @@ function renderTicketControls(run) {
   if (['submitted', 'working'].includes(ticket.status)) {
     const cancel = node('button', 'command-button reject'); cancel.innerHTML = '<i data-lucide="square"></i>取消任务';
     cancel.disabled = Boolean(run.assignment?.cancel_requested);
-    cancel.onclick = () => void action('cancel'); actions.append(cancel);
-  } else if (run.assignment?.acceptance.verdict !== 'passed') {
+    cancel.onclick = () => void action('cancel', { assignment_id: assignmentId, status: ticket.status }); actions.append(cancel);
+  } else if (['completed', 'failed', 'canceled', 'interrupted'].includes(ticket.status) && run.assignment?.acceptance.verdict !== 'passed' &&
+    (ticket.task.metadata?.delegated_by !== 'dsh-controller' || ticket.status === 'interrupted')) {
     const form = node('form', 'retry-form');
     const review = node('input'); review.type = 'checkbox'; review.required = true;
     const reviewLabel = node('label', 'review-checkbox'); reviewLabel.append(review, document.createTextNode('已检查副作用，并确认旧执行进程已停止'));
     const reason = node('textarea'); reason.required = true; reason.placeholder = '检查证据与处理原因'; reason.setAttribute('aria-label', '重试检查证据'); reason.maxLength = 8000;
     const retry = node('button', 'command-button'); retry.type = 'submit'; retry.value = 'retry'; retry.innerHTML = '<i data-lucide="rotate-cw"></i>重新排队';
-    actions.append(retry);
+    if (ticket.task.metadata?.delegated_by !== 'dsh-controller') actions.append(retry);
     if (ticket.status === 'interrupted') {
       const resolve = node('button', 'command-button reject'); resolve.type = 'submit'; resolve.value = 'resolve'; resolve.innerHTML = '<i data-lucide="archive"></i>关闭工单'; actions.append(resolve);
     }
     form.append(reviewLabel, reason, actions);
-    form.onsubmit = event => { event.preventDefault(); void action(event.submitter.value, { assignment_id: ticket.current_assignment, side_effects_reviewed: review.checked, reason: reason.value }); };
+    form.onsubmit = event => { event.preventDefault(); void action(event.submitter.value, { assignment_id: assignmentId, side_effects_reviewed: review.checked, reason: reason.value }); };
     target.append(form, error); return;
   }
   target.append(actions, error);
 }
+function historyQuery() {
+  return new URLSearchParams({ category: state.category, page: state.page, q: $('#search').value,
+    status: $('#filter').value, sort: $('#sort').value }).toString();
+}
+let resetQueueScroll = false;
 async function refresh() {
   if (state.busy) return;
   state.busy = true;
+  const query = historyQuery();
+  let queryAccepted = false;
   try {
-    const [response, ticketResponse] = await Promise.all([fetch('/api/runs'), fetch('/api/tickets')]);
-    if (!response.ok || !ticketResponse.ok) throw new Error('连接失败');
-    const ticketData = await ticketResponse.json(), tickets = ticketData.tickets;
-    const ids = new Set(tickets.flatMap(item => item.run_ids));
-    const historical = (await response.json()).runs.filter(item => !ids.has(item.run_id));
-    state.runs = [...tickets.map(item => ({ ...item, run_id: `ticket:${item.id}`, at: item.created_at, duration_ms: null })), ...historical];
-    const executor = ticketData.executor;
-    $('#executor').textContent = executor.alive ? `执行器在线 · 并发上限 ${executor.workers} · 心跳 ${time(executor.heartbeat)}` : '执行器未运行';
-    if (!state.selected && state.runs.length) state.selected = state.runs[0].run_id;
-    renderList(); await refreshDetail();
+    const [response, workflowResponse] = await Promise.all([fetch(`/api/history?${query}`), fetch('/api/workflows')]);
+    if (!response.ok || !workflowResponse.ok) throw new Error('连接失败');
+    renderWorkflows(await workflowResponse.json());
+    const history = await response.json();
+    const executor = history.executor;
+    const status = executor.alive ? `执行器在线 · 并发上限 ${executor.workers} · 心跳 ${time(executor.heartbeat)}` : '执行器未运行';
+    $('#executor').replaceChildren(node('span', '', status), node('span', 'log-path', `日志目录 ${history.directory}`));
+    if (query === historyQuery()) {
+      queryAccepted = true;
+      state.history = history;
+      state.runs = history.rows;
+      state.page = history.page;
+      state.pages = history.pages;
+      renderList(resetQueueScroll);
+      resetQueueScroll = false;
+    }
+    await refreshDetail();
     $('#connection').textContent = '本机已连接'; $('#connection-dot').classList.add('online');
   } catch (error) { $('#connection').textContent = '连接中断'; $('#connection-dot').classList.remove('online'); }
-  finally { state.busy = false; }
+  finally {
+    state.busy = false;
+    if ((!queryAccepted && query !== historyQuery()) || (queryAccepted && resetQueueScroll)) void refresh();
+  }
 }
-$('#search').oninput = renderList; $('#filter').onchange = renderList; $('#refresh').onclick = () => void refresh();
+function updateHistory(page = 1) {
+  state.page = page;
+  resetQueueScroll = true;
+  void refresh();
+}
+$('#search').oninput = $('#filter').onchange = $('#sort').onchange = () => updateHistory();
+for (const button of $('#categories').querySelectorAll('button')) button.onclick = () => {
+  state.category = button.dataset.category;
+  updateHistory();
+};
+$('#previous').onclick = () => updateHistory(state.page - 1);
+$('#next').onclick = () => updateHistory(state.page + 1);
+$('#refresh').onclick = () => void refresh();
 icons(); void refresh(); setInterval(() => void refresh(), 2000);
+
+const workflowLabels = { planning: '规划中', working: '执行中', awaiting_acceptance: '等待子任务验收',
+  awaiting_final_acceptance: '等待最终验收', completed: '已完成', blocked: '需要处理', stopped: '达到上限', canceled: '已取消' };
+function renderWorkflows(data) {
+  $('#controller').textContent = data.controller.alive ? '控制器在线' : '控制器未启动';
+  const target = $('#workflows'); target.replaceChildren();
+  if (!data.workflows.length) { target.append(node('p', 'muted', '暂无后台流程')); return; }
+  for (const item of data.workflows) {
+    const row = node('button', 'workflow-row');
+    row.append(node('strong', '', item.id), node('span', '', workflowLabels[item.state.status] || item.state.status),
+      node('span', 'muted', `${item.state.rounds.length}/${item.config.max_rounds} 轮`), node('span', 'workflow-goal', item.config.objective));
+    row.onclick = () => chooseTask(`workflow:${item.id}`);
+    target.append(row);
+  }
+}
+async function refreshWorkflow(id, request) {
+  const response = await fetch(`/api/workflows/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new Error('无法读取后台流程');
+  const item = await response.json();
+  if (request !== detailRequest) return;
+  const signature = JSON.stringify([item.id, item.revision]);
+  if (state.signature === signature) return;
+  state.signature = signature;
+  const target = $('#detail');
+  const scrollTop = target.dataset.selection === state.selected ? target.scrollTop : 0;
+  target.dataset.selection = state.selected;
+  target.replaceChildren();
+  const heading = node('div', 'detail-header');
+  heading.append(node('h2', '', item.id), node('span', 'badge', workflowLabels[item.state.status])); target.append(heading);
+  target.append(node('p', 'objective', item.config.objective));
+  const metadata = node('dl', 'metadata');
+  for (const [name, value] of [['工作目录', item.config.working_directory], ['已用轮次', `${item.state.rounds.length} / ${item.config.max_rounds}`],
+    ['已派子任务', `${item.state.rounds.reduce((n, round) => n + round.workers.length, 0)} / ${item.config.max_tasks}`],
+    ['已报告 Token', `${item.state.total_tokens} / ${item.config.max_total_tokens}`], ['时间上限', `${item.config.max_duration_seconds} s`]]) {
+    metadata.append(node('dt', '', name), node('dd', '', value));
+  }
+  target.append(metadata);
+  if (item.state.reason) target.append(node('p', 'evidence', item.state.reason));
+  if (item.state.summary) target.append(node('pre', '', item.state.summary));
+  const error = node('p', 'error');
+  async function mutate(action, body = {}) {
+    try {
+      const reply = await fetch(`/api/workflows/${encodeURIComponent(id)}/${action}`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-DSH-Request': 'dashboard' }, body: JSON.stringify(body) });
+      const result = await reply.json(); if (!reply.ok) throw new Error(result.error);
+      state.signature = null; await refresh();
+    } catch (err) { error.textContent = err.message; }
+  }
+  if (!['completed', 'blocked', 'stopped', 'canceled'].includes(item.state.status)) {
+    const cancel = node('button', 'command-button reject'); cancel.innerHTML = '<i data-lucide="square"></i>取消流程';
+    cancel.onclick = () => void mutate('cancel'); target.append(cancel);
+  }
+  const list = node('ol', 'workflow-rounds');
+  for (const [index, round] of item.state.rounds.entries()) {
+    const li = node('li'); li.append(node('h3', '', `第 ${index + 1} 轮`));
+    for (const [ticket, label] of [[round.planner, 'Planner'], ...round.workers.map((ticket, n) => [ticket, `Worker ${n + 1}`])]) {
+      const button = node('button', 'command-button', label);
+      button.onclick = () => chooseTask(`ticket:${ticket}`);
+      li.append(button);
+    }
+    if (round.decision) li.append(node('p', 'muted', round.decision.reason));
+    list.append(li);
+  }
+  target.append(list);
+  if (item.state.status === 'awaiting_final_acceptance') {
+    const form = node('form', 'verification-form');
+    const reviewer = node('input'); reviewer.required = true; reviewer.value = '用户'; reviewer.maxLength = 128;
+    const reviewerLabel = node('label', '', '验收人'); reviewerLabel.append(reviewer);
+    const evidence = node('textarea'); evidence.required = true; evidence.maxLength = 16000;
+    const evidenceLabel = node('label', '', '最终验收证据'); evidenceLabel.append(evidence);
+    const actions = node('div', 'verification-actions');
+    for (const [verdict, label, icon] of [['passed', '验收通过', 'check'], ['failed', '验收未通过', 'x']]) {
+      const button = node('button', 'command-button'); button.type = 'submit'; button.value = verdict;
+      button.innerHTML = `<i data-lucide="${icon}"></i>${label}`; actions.append(button);
+    }
+    form.append(reviewerLabel, evidenceLabel, actions);
+    form.onsubmit = event => { event.preventDefault(); void mutate('verification', { revision: item.revision,
+      verdict: event.submitter.value, reviewer: reviewer.value, evidence: evidence.value.split('\n').filter(value => value.trim()) }); };
+    target.append(form);
+  }
+  const events = node('ol', 'timeline');
+  for (const event of item.events) {
+    const li = node('li'); li.append(node('time', '', time(event.at)), node('span', 'marker'),
+      node('span', 'event-detail', `${event.kind} ${event.detail.reason || ''}`)); events.append(li);
+  }
+  target.append(error, events); icons();
+  target.scrollTop = scrollTop;
+}

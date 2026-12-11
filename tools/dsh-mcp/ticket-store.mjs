@@ -45,6 +45,7 @@ export class TicketStore {
         kind TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS assignment_ticket ON assignments(ticket_id);
       CREATE INDEX IF NOT EXISTS events_ticket ON ticket_events(ticket_id);
+      CREATE TABLE IF NOT EXISTS synchronous_options (ticket_id TEXT PRIMARY KEY, options TEXT NOT NULL, source TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS runtime (id INTEGER PRIMARY KEY CHECK(id=1), pid INTEGER, heartbeat TEXT, workers INTEGER);`);
   }
   close() { this.db.close(); }
@@ -77,25 +78,61 @@ export class TicketStore {
           run_ids: assignments.map(item => item.run_id).filter(Boolean),
           acceptance: last?.acceptance || { verdict: 'pending' }, error: last?.result?.error || null }; });
   }
-  submit(task) {
+  submit(task, options = null, source = 'mcp') {
     assertTask(task);
     const normalized = { allowed_paths: [], forbidden_actions: [], context: '', timeout_seconds: 120, metadata: {}, ...task };
     const body = stable(normalized);
-    if (process.env.DEEPSEEK_RELAY_API_KEY && body.includes(process.env.DEEPSEEK_RELAY_API_KEY)) {
+    if (process.env.DEEPSEEK_RELAY_API_KEY && (body.includes(process.env.DEEPSEEK_RELAY_API_KEY) ||
+        stable(options).includes(process.env.DEEPSEEK_RELAY_API_KEY))) {
       throw new Error('Do not place credentials in task contents.');
     }
     const fingerprint = createHash('sha256').update(body).digest('hex');
     return this.tx(() => {
       const existing = this.db.prepare('SELECT id,fingerprint FROM tickets WHERE task_id=?').get(task.task_id);
       if (existing) {
-        if (existing.fingerprint !== fingerprint) throw new Error(`TASK_CONFLICT: task_id already has fingerprint ${existing.fingerprint}`);
+        const saved = this.executionOptions(existing.id);
+        if (existing.fingerprint !== fingerprint || (options && stable(options) !== stable(saved ?? {}))) {
+          throw new Error('TASK_CONFLICT: task_id already exists with different task content or execution options.');
+        }
         return { ...this.get(existing.id), deduplicated: true };
       }
       const id = randomUUID(), at = now();
       this.db.prepare('INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?)')
         .run(id, task.task_id, fingerprint, body, 'submitted', null, at, at);
+      if (options) this.db.prepare('INSERT INTO synchronous_options VALUES (?,?,?)').run(id, stable(options), source);
       this.event(id, 'submitted', { delegated_by: task.metadata?.delegated_by || 'caller' });
       return { ...this.get(id), deduplicated: false };
+    });
+  }
+  executionOptions(id) {
+    return decode(this.db.prepare('SELECT options FROM synchronous_options WHERE ticket_id=?').get(id)?.options);
+  }
+  history() {
+    const rows = this.db.prepare(`SELECT t.id,t.status,t.created_at,
+      json_extract(t.task, '$.task_id') AS task_id, json_extract(t.task, '$.objective') AS objective,
+      json_extract(t.task, '$.metadata.role') AS role, json_extract(t.task, '$.metadata.delegated_by') AS delegated_by,
+      s.source,a.acceptance,json_extract(a.result, '$.duration_ms') AS duration_ms
+      FROM tickets t LEFT JOIN assignments a ON a.id=t.current_assignment
+      LEFT JOIN synchronous_options s ON s.ticket_id=t.id`).all();
+    return rows.map(({ id, created_at, delegated_by, source, role, acceptance, ...row }) => ({
+      ...row, at: created_at, run_id: `ticket:${id}`,
+      category: delegated_by === 'dsh-controller' ? 'workflow' : source ? 'sync' : 'durable', source, role,
+      acceptance: { verdict: decode(acceptance)?.verdict || 'pending' },
+    }));
+  }
+  historicalRunIds() {
+    return new Set(this.db.prepare('SELECT run_id FROM assignments WHERE run_id IS NOT NULL').all().map(row => row.run_id));
+  }
+  cancelWait(id, attempt) {
+    return this.tx(() => {
+      const ticket = this.get(id);
+      if (ticket.status === 'submitted' && ticket.assignments.length + 1 === attempt) {
+        this.db.prepare("UPDATE tickets SET status='canceled',updated_at=? WHERE id=?").run(now(), id);
+      } else if (ticket.status === 'working' && ticket.assignments.length === attempt) {
+        if (ticket.assignments.at(-1).cancel_requested) return;
+        this.db.prepare('UPDATE assignments SET cancel_requested=1 WHERE id=?').run(ticket.current_assignment);
+      } else return;
+      this.event(id, 'cancel_requested', { assignment_id: ticket.current_assignment, reason: 'Synchronous caller disconnected or canceled.' });
     });
   }
   heartbeat(workers) {
@@ -123,6 +160,15 @@ export class TicketStore {
       }
     });
   }
+  hasLiveTickets() {
+    return Boolean(this.db.prepare("SELECT 1 FROM tickets WHERE status IN ('submitted','working') LIMIT 1").get());
+  }
+  releaseRuntimeIfIdle() {
+    return this.tx(() => {
+      if (this.hasLiveTickets()) return false;
+      return this.db.prepare('DELETE FROM runtime WHERE id=1 AND pid=?').run(process.pid).changes > 0;
+    });
+  }
   claim(maxWorkers = 1) {
     if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 4) throw new Error('workers must be 1..4.');
     return this.tx(() => {
@@ -133,6 +179,7 @@ export class TicketStore {
         const task = decode(row.task);
         try {
           assertTask(task);
+          if (!this.workflowAdmits(task)) continue;
           if (active.some(item => conflicting(task, decode(item.task)))) continue;
         } catch { continue; } // Invalid/moved workspaces remain visible and cancellable.
         const id = randomUUID(), at = now();
@@ -172,12 +219,17 @@ export class TicketStore {
         .run(status, JSON.stringify(redact(result)), now(), id);
       this.db.prepare('UPDATE tickets SET status=?,updated_at=? WHERE current_assignment=?').run(status, now(), id);
       this.event(row.ticket_id, 'finished', { assignment_id: id, status, error: result.error });
+      this.refreshWorkflowUsage(this.get(row.ticket_id).task);
       return true;
     });
   }
-  cancel(id) {
+  cancel(id, expectedAssignment, expectedStatus) {
     return this.tx(() => {
       const ticket = this.get(id);
+      if (expectedAssignment !== undefined &&
+          (ticket.current_assignment !== expectedAssignment || (expectedStatus !== undefined && ticket.status !== expectedStatus))) {
+        throw new Error('The displayed assignment changed. Refresh before canceling.');
+      }
       if (ticket.status === 'submitted') this.db.prepare("UPDATE tickets SET status='canceled',updated_at=? WHERE id=?").run(now(), ticket.id);
       else if (ticket.status === 'working') this.db.prepare('UPDATE assignments SET cancel_requested=1 WHERE id=?').run(ticket.current_assignment);
       else return ticket;
@@ -191,6 +243,9 @@ export class TicketStore {
       const ticket = this.get(id);
       if (!['failed', 'canceled', 'interrupted', 'completed'].includes(ticket.status) || ticket.current_assignment !== assignmentId) {
         throw new Error('Wait for a terminal ticket and name its latest assignment (null if never started).');
+      }
+      if (!resolve && ticket.task.metadata?.delegated_by === 'dsh-controller') {
+        throw new Error('Workflow children cannot be retried. Review the workflow and submit a new workflow_id.');
       }
       const last = ticket.assignments.at(-1);
       if (resolve && ticket.status !== 'interrupted') throw new Error('Only interrupted tickets need reviewed resolution.');
@@ -213,8 +268,53 @@ export class TicketStore {
       this.db.prepare('UPDATE assignments SET acceptance=? WHERE id=?').run(JSON.stringify(accepted), assignmentId);
       this.db.prepare('UPDATE tickets SET updated_at=? WHERE id=?').run(now(), ticket.id);
       this.event(ticket.id, 'verification', { assignment_id: assignmentId, ...accepted });
+      if (verification.verdict === 'failed') this.revokeWorkflowAcceptance(ticket.task, ticket.id);
       return accepted;
     });
   }
   findRun(runId) { return this.db.prepare('SELECT ticket_id,id FROM assignments WHERE run_id=?').get(runId); }
+  workflowFor(task) {
+    if (task?.metadata?.delegated_by !== 'dsh-controller') return null;
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflows'").get()) return null;
+    const row = this.db.prepare('SELECT * FROM workflows WHERE id=?').get(task.metadata.parent_task_id);
+    return row ? { ...row, config: decode(row.config), state: decode(row.state) } : null;
+  }
+  workflowUsage(id) {
+    const rows = this.db.prepare(`SELECT a.result FROM assignments a JOIN tickets t ON t.id=a.ticket_id
+      WHERE json_extract(t.task, '$.metadata.delegated_by')='dsh-controller'
+      AND json_extract(t.task, '$.metadata.parent_task_id')=? AND a.result IS NOT NULL`).all(id);
+    const values = rows.map(row => decode(row.result)?.usage?.total_tokens);
+    return { total: values.filter(value => Number.isSafeInteger(value) && value >= 0).reduce((sum, value) => sum + value, 0),
+      complete: values.every(value => Number.isSafeInteger(value) && value >= 0) };
+  }
+  workflowAdmits(task) {
+    if (task.metadata?.delegated_by !== 'dsh-controller') return true;
+    const workflow = this.workflowFor(task);
+    if (!workflow || !['planning', 'working'].includes(workflow.state.status)) return false;
+    if (Date.now() - Date.parse(workflow.created_at) >= workflow.config.max_duration_seconds * 1000) return false;
+    const usage = this.workflowUsage(workflow.id);
+    const blocked = this.db.prepare(`SELECT 1 FROM tickets t LEFT JOIN assignments a ON a.id=t.current_assignment
+      WHERE json_extract(t.task, '$.metadata.delegated_by')='dsh-controller'
+      AND json_extract(t.task, '$.metadata.parent_task_id')=?
+      AND (t.status IN ('failed','canceled','interrupted') OR json_extract(a.acceptance, '$.verdict')='failed') LIMIT 1`).get(workflow.id);
+    return !blocked && usage.complete && usage.total < workflow.config.max_total_tokens;
+  }
+  refreshWorkflowUsage(task) {
+    const workflow = this.workflowFor(task);
+    if (!workflow) return;
+    workflow.state.total_tokens = this.workflowUsage(workflow.id).total;
+    this.db.prepare('UPDATE workflows SET state=?,revision=revision+1,updated_at=? WHERE id=?')
+      .run(JSON.stringify(workflow.state), now(), workflow.id);
+  }
+  revokeWorkflowAcceptance(task, childId) {
+    const workflow = this.workflowFor(task);
+    if (!workflow || workflow.state.status !== 'completed') return;
+    const evidence = [`Child ${childId} acceptance was revoked after final acceptance.`];
+    workflow.state.status = 'blocked'; workflow.state.reason = evidence[0];
+    workflow.state.acceptance = { verdict: 'failed', reviewer: 'controller:child-revocation', evidence, at: now() };
+    this.db.prepare('UPDATE workflows SET state=?,revision=revision+1,updated_at=? WHERE id=?')
+      .run(JSON.stringify(workflow.state), now(), workflow.id);
+    this.db.prepare('INSERT INTO workflow_events(workflow_id,at,kind,detail) VALUES (?,?,?,?)')
+      .run(workflow.id, now(), 'child_acceptance_revoked', JSON.stringify({ child_id: childId, evidence }));
+  }
 }

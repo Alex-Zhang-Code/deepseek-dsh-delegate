@@ -7,13 +7,26 @@ import { test } from 'node:test';
 import { executeTask, root, validateResult } from '../tools/dsh-mcp/task-runner.mjs';
 import { listRuns, readRun, recordVerification, exportLangfuse, createTrace } from '../tools/dsh-mcp/trace-store.mjs';
 import { createDashboard } from '../tools/dsh-mcp/dashboard.mjs';
+import { TicketStore, processAlive } from '../tools/dsh-mcp/ticket-store.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
 
 const template = JSON.parse(fs.readFileSync(path.join(root, 'tests/fixtures/task.json'), 'utf8'));
 function setup(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh traces '));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(async () => {
+    if (fs.existsSync(path.join(directory, 'tickets.sqlite'))) {
+      const store = new TicketStore(directory);
+      const { pid } = store.health();
+      store.close();
+      if (pid && processAlive(pid)) {
+        process.kill(pid);
+        for (let attempt = 0; attempt < 50 && processAlive(pid); attempt++) await delay(50);
+      }
+    }
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const env = { DEEPSEEK_RELAY_API_KEY: 'test-secret-value', DSH_TRACE_DIR: directory, DSH_TRACE_ENABLED: '1',
     DSH_TRACE_CONTENT: '1', LANGFUSE_BASE_URL: '', LANGFUSE_PUBLIC_KEY: '', LANGFUSE_SECRET_KEY: '' };
   const task = { ...structuredClone(template), working_directory: root,
@@ -130,5 +143,9 @@ test('MCP exposes acceptance and shares task trace identifiers with the dashboar
     run_id: runId, verdict: 'passed', reviewer: 'test-caller', evidence: ['Independently checked fixture ok.'],
   } });
   assert.equal(JSON.parse(verification.content[0].text).verdict, 'passed');
-  assert.equal(readRun(directory, runId).acceptance.reviewer, 'test-caller');
+  const store = new TicketStore(directory);
+  try {
+    const attempt = store.findRun(runId);
+    assert.equal(store.get(attempt.ticket_id).assignments[0].acceptance.reviewer, 'test-caller');
+  } finally { store.close(); }
 });

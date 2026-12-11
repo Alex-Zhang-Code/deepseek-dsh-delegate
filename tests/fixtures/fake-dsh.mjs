@@ -36,6 +36,14 @@ if (scenario === 'hang') {
   emit({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage });
   emit({ type: 'status', phase: 'step_end', turn: 1, step: 2, usage: { inputTokens: 2, outputTokens: 4, totalTokens: 6 } });
   let text = 'fixture ok';
+  if (process.env.DSH_FAKE_WORKFLOW === '1' && task.metadata?.role === 'planner') {
+    const context = JSON.parse(task.context);
+    text = JSON.stringify(context.accepted_results.length
+      ? { action: 'finish', reason: 'Accepted fixture available.', summary: 'Fixture summary.' }
+      : { action: 'dispatch', reason: 'Collect a fixture result.', tasks: [
+        { objective: 'Return fixture ok.', acceptance_criteria: ['Match fixture ok.'] },
+      ] });
+  }
   if (scenario === 'empty') text = '';
   if (scenario === 'unicode') text = '\u8fde\u63a5\u6b63\u5e38\u3002';
   if (scenario === 'echo') text = JSON.stringify({ objective: task.objective, context: task.context,

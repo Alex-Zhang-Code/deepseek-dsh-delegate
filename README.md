@@ -118,7 +118,7 @@ and keeps Tickets/Assignments in SQLite; it is not a full A2A network service.
 `completed` means the DSH event stream and output format passed validation.
 The caller must still verify the answer, acceptance criteria and any file
 changes. `mode` and `allowed_paths` are prompt constraints, not an OS sandbox.
-Calls are serialized within one MCP server. Timeout excludes queue time;
+Calls share the executor with other clients using the same trace directory. Timeout excludes queue time;
 failed or canceled tasks are not automatically retried.
 
 ## Durable multi-agent work
@@ -133,9 +133,25 @@ restart; uncertain interrupted work requires explicit review before retry.
 The existing dashboard now includes Tickets, attempt selection, execution
 events, cancellation, reviewed retry/resolution and independent acceptance.
 Default concurrency is one; optional 1..4 workers require separate workspaces.
-Sync calls remain compatible and do not participate in durable workspace locks.
+Synchronous MCP and PowerShell calls share concurrency and workspace locks
+with durable tasks using the same `DSH_TRACE_DIR`.
+The dashboard searches and pages through all task history. The category filters
+separate synchronous delegation, background Tickets, workflow children and
+legacy direct runs. The status line displays the active log directory. Each
+assignment detail shows its JSONL path when a trace exists, and its SQLite path
+when it belongs to a Ticket.
 No notification wakes an inactive Codex conversation: poll/recover Tickets.
 See [durable task usage, recovery and delivery](docs/durable-tasks.md).
+
+## Background planning
+
+The optional [minimal background controller](docs/background-controller.md)
+uses the existing DSH model to plan bounded read-only tasks. It automatically
+continues after independent worker acceptance, enforces round/task/time and
+observed-token limits, and requires separate final acceptance. Workflows and
+round links appear in the dashboard. Submit with `submit_deepseek_workflow` or
+`node tools/dsh-mcp/controller-cli.mjs submit --file ...`.
+It does not wake an inactive Codex conversation or automatically retry failures.
 
 ## Tests
 
@@ -145,6 +161,7 @@ Run from the repository root after installing dependencies:
 node --test tests/test-dsh-mcp.mjs
 node --test tests/test-observability.mjs
 node --test tests/test-tickets.mjs
+node --test tests/test-controller.mjs
 ```
 
 This offline suite uses a dummy credential and fake DSH. Windows timeout and

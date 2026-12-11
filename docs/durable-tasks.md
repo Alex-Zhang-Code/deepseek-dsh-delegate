@@ -23,12 +23,13 @@ in `local/observability/tickets.sqlite` (including its WAL/SHM sidecars).
 | `resolve_deepseek_task` | Close an interrupted Ticket after reviewing effects and processes |
 | `verify_deepseek_task` | Record caller acceptance against the latest terminal Assignment |
 
-The existing synchronous `delegate_to_deepseek` and `scripts/invoke-dsh.ps1`
-remain compatible. They use the full version 1.0 task schema and their existing
-JSONL traces. They do not participate in durable scheduling, deduplication or
-workspace admission. Do not mix direct synchronous and asynchronous writes in
-the same workspace. Prefer durable submission for work that must survive a
-client disconnect or coordinate with other Tickets.
+The synchronous `delegate_to_deepseek` and `scripts/invoke-dsh.ps1` use the
+same executor, workspace admission and task-ID deduplication. Both accept the
+full version 1.0 task or simplified input. An identical task ID returns the
+saved result. Use a new ID for a new run, or explicitly retry a reviewed
+attempt. Keep CLI launcher overrides and event collection options consistent
+when resuming a synchronous submission. Use durable submission to let work
+continue after the client disconnects.
 
 ## Simplified input
 

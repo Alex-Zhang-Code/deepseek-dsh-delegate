@@ -8,6 +8,11 @@ const runPattern = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i;
 const terminal = new Set(['completed', 'failed', 'canceled']);
 const sensitive = /^(authorization|cookie|set-cookie|api[-_]?key|.*secret.*|.*password.*|access[-_]?token|refresh[-_]?token|id[-_]?token|credential)$/i;
 
+export function runLogPath(directory, runId) {
+  if (!runPattern.test(runId)) throw new Error('Invalid run ID.');
+  return path.join(directory, `${runId}.jsonl`);
+}
+
 export function traceDirectory(env = process.env) {
   return path.resolve(env.DSH_TRACE_DIR || path.join(root, 'local/observability'));
 }
@@ -29,8 +34,7 @@ export function sanitize(value, env = process.env, depth = 0) {
 }
 
 export function readRun(directory, runId) {
-  if (!runPattern.test(runId)) throw new Error('Invalid run ID.');
-  const file = path.join(directory, `${runId}.jsonl`);
+  const file = runLogPath(directory, runId);
   if (!fs.existsSync(file)) return null;
   const events = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).flatMap(line => {
     try { return [JSON.parse(line)]; } catch { return []; }
@@ -53,10 +57,36 @@ export function listRuns(directory, limit = 200) {
     .map(name => ({ id: name.slice(0, -6), modified: fs.statSync(path.join(directory, name)).mtimeMs }))
     .sort((a, b) => b.modified - a.modified).slice(0, limit).flatMap(({ id }) => {
       const run = readRun(directory, id);
-      if (!run) return [];
-      const { events, result, ...summary } = run;
-      return [{ ...summary, event_count: events.length, error: result?.error || null, usage: result?.usage || null }];
+      const summary = summarizeRun(run);
+      return summary ? [summary] : [];
     });
+}
+
+function summarizeRun(run) {
+  if (!run) return null;
+  const { events, result, ...summary } = run;
+  return { ...summary, event_count: events.length, error: result?.error || null, usage: result?.usage || null };
+}
+
+export function indexRuns(directory, cache, excluded) {
+  const available = new Set();
+  const runs = [];
+  for (const name of fs.readdirSync(directory)) {
+    const id = name.slice(0, -6);
+    if (!name.endsWith('.jsonl') || !runPattern.test(id) || excluded.has(id)) continue;
+    const stat = fs.statSync(runLogPath(directory, id), { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    available.add(id);
+    const signature = `${stat.mtimeMs}:${stat.size}`;
+    let entry = cache.get(id);
+    if (entry?.signature !== signature) {
+      entry = { signature, run: summarizeRun(readRun(directory, id)) };
+      cache.set(id, entry);
+    }
+    if (entry.run) runs.push(entry.run);
+  }
+  for (const id of cache.keys()) if (!available.has(id)) cache.delete(id);
+  return runs;
 }
 
 export function recordVerification(directory, runId, verification, env = process.env) {
@@ -123,7 +153,7 @@ export async function exportLangfuse(run, result, env = process.env) {
   return { enabled: true, sent: true };
 }
 
-export function createTrace(task, env = process.env) {
+export function createTrace(task, env = process.env, source) {
   if (env.DSH_TRACE_ENABLED === '0') return null;
   const directory = traceDirectory(env);
   const runId = randomUUID();
@@ -135,6 +165,7 @@ export function createTrace(task, env = process.env) {
     parent_span_id: /^[0-9a-f]{16}$/i.test(meta.parent_span_id) && !/^0+$/.test(meta.parent_span_id) ? meta.parent_span_id : null,
     parent_task_id: typeof meta.parent_task_id === 'string' ? meta.parent_task_id : null,
     delegated_by: meta.delegated_by || 'caller', assigned_to: 'DeepSeek Harness',
+    ...(source ? { source } : {}),
     task_id: typeof task?.task_id === 'string' ? task.task_id : 'unknown',
     objective: typeof task?.objective === 'string' ? task.objective : '',
     working_directory: task?.working_directory, mode: task?.mode,

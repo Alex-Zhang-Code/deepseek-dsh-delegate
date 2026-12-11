@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { Client } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
 import { executeTask, validateResult, root } from '../tools/dsh-mcp/task-runner.mjs';
+import { TicketStore } from '../tools/dsh-mcp/ticket-store.mjs';
 
 const fixture = path.join(root, 'tests/fixtures/fake-dsh.mjs');
 const cli = path.join(root, 'tools/dsh-mcp/cli.mjs');
@@ -35,6 +36,17 @@ function temporary(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh adapter test '));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+function scheduler(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sync-test-'));
+  t.after(async () => {
+    const store = new TicketStore(directory);
+    const { pid } = store.health();
+    store.close();
+    if (pid && alive(pid)) { process.kill(pid); await until(() => !alive(pid), 'executor stop'); }
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  return { DSH_TRACE_DIR: directory, DSH_MAX_WORKERS: '1' };
 }
 async function connect(t, extraEnv = {}) {
   const transport = new StdioClientTransport({ command: process.execPath, args: [server], cwd: root,
@@ -124,9 +136,10 @@ test('rejects a junction/symlink that escapes the task workspace', async t => {
 
 test('CLI accepts BOM UTF-8 tasks and emits one normalized JSON result', t => {
   const dir = temporary(t);
+  const env = { ...process.env, ...offlineEnv, ...scheduler(t) };
   const file = path.join(dir, 'task with spaces.json');
   fs.writeFileSync(file, `\uFEFF${JSON.stringify(makeTask('unicode'))}`);
-  const outcome = spawnSync(process.execPath, [cli, '--task-file', file], { env: { ...process.env, ...offlineEnv }, encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const outcome = spawnSync(process.execPath, [cli, '--task-file', file], { env, encoding: 'utf8', timeout: 10000, windowsHide: true });
   assert.equal(outcome.status, 0, outcome.stderr);
   assert.equal(outcome.stdout.trim().split('\n').length, 1);
   assert.equal(JSON.parse(outcome.stdout).final_text, '\u8fde\u63a5\u6b63\u5e38\u3002');
@@ -173,42 +186,54 @@ test('throwing status observer does not leave a DSH process running', async () =
   assert.equal(outcome.result.status, 'failed');
 });
 
-test('Windows PowerShell wrapper forwards flags, unicode and failure codes', { skip: process.platform !== 'win32' }, () => {
+test('Windows PowerShell wrapper forwards flags, unicode and failure codes', { skip: process.platform !== 'win32' }, t => {
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'tests/test-invoke-dsh.ps1')],
-    { cwd: root, env: { ...process.env, ...offlineEnv }, encoding: 'utf8', timeout: 30000, windowsHide: true });
+    { cwd: root, env: { ...process.env, ...offlineEnv, ...scheduler(t) }, encoding: 'utf8', timeout: 30000, windowsHide: true });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /4 scenarios passed/);
 });
 
 test('MCP SDK initializes, lists the tool and validates success/error structured results', async t => {
-  const { client, call } = await connect(t);
+  const { client, call } = await connect(t, scheduler(t));
   assert.equal(client.getServerVersion().name, 'deepseek-dsh');
   const { tools } = await client.listTools();
   assert.equal(tools[0].name, 'delegate_to_deepseek');
-  assert.deepEqual(tools[0].inputSchema, (await import('../tools/dsh-mcp/task-runner.mjs')).taskSchema);
+  assert.deepEqual(tools[0].inputSchema, (await import('../tools/dsh-mcp/task-builder.mjs')).delegationSchema);
   const ok = await call(makeTask());
   assert.equal(ok.isError, false); valid(ok.structuredContent);
   assert.deepEqual(JSON.parse(ok.content[0].text), ok.structuredContent);
-  const failed = await call(makeTask('failure'));
+  const failed = await call(makeTask('failure', { task_id: 'structured-failure' }));
   assert.equal(failed.isError, true);
   assert.equal(failed.structuredContent.error.code, 'PI_AI_ERROR');
   const invalid = await call(makeTask('success', { mode: 'workspace_write', allowed_paths: [] }));
   assert.equal(invalid.structuredContent.error.code, 'INVALID_TASK');
+  const { task_id, objective, working_directory, acceptance_criteria } = makeTask();
+  const simple = await call({ task_id: task_id + '-simple', objective, working_directory, acceptance_criteria });
+  assert.equal(simple.structuredContent.status, 'completed');
   await assert.rejects(client.callTool({ name: 'wrong-tool', arguments: {} }), /Unknown tool/);
 });
 
-test('MCP calls are serialized within one server', async t => {
+test('independent MCP clients share one queue with durable submissions', async t => {
   const log = path.join(temporary(t), 'events.jsonl');
-  const { call } = await connect(t, { DSH_FAKE_LOG: log });
-  const results = await Promise.all(['first', 'second'].map(task_id => call(makeTask('slow', { task_id }))));
+  const env = { ...scheduler(t), DSH_FAKE_LOG: log };
+  const { call } = await connect(t, env);
+  const second = await connect(t, env);
+  const first = call(makeTask('slow', { task_id: 'first' }));
+  await until(() => records(log).some(item => item.task_id === 'first'), 'initial synchronous call');
+  const task = makeTask('slow', { task_id: 'background' });
+  const { task_id, objective, working_directory, acceptance_criteria, metadata } = task;
+  const reply = await second.client.callTool({ name: 'submit_deepseek_task', arguments: { task_id, objective, working_directory, acceptance_criteria, metadata } });
+  assert.ok(JSON.parse(reply.content[0].text).id);
+  const last = second.call(makeTask('slow', { task_id: 'second' }));
+  const results = await Promise.all([first, last]);
   results.forEach(item => assert.equal(item.isError, false));
   const lifecycle = records(log).map(item => `${item.event}:${item.task_id}`);
-  assert.deepEqual(lifecycle, ['start:first', 'end:first', 'start:second', 'end:second']);
+  assert.deepEqual(lifecycle, ['start:first', 'end:first', 'start:background', 'end:background', 'start:second', 'end:second']);
 });
 
 test('MCP cancellation cleans up and skips queued canceled tasks', async t => {
   const log = path.join(temporary(t), 'events.jsonl');
-  const { call } = await connect(t, { DSH_FAKE_LOG: log });
+  const { call } = await connect(t, { ...scheduler(t), DSH_FAKE_LOG: log });
   const running = new AbortController();
   const queued = new AbortController();
   t.after(() => { running.abort(); queued.abort(); });
@@ -228,7 +253,7 @@ test('MCP cancellation cleans up and skips queued canceled tasks', async t => {
 
 test('MCP stdin disconnect terminates active DSH and its descendants', async t => {
   const log = path.join(temporary(t), 'events.jsonl');
-  const { client, transport, call } = await connect(t, { DSH_FAKE_LOG: log });
+  const { client, transport, call } = await connect(t, { ...scheduler(t), DSH_FAKE_LOG: log });
   const serverPid = transport.pid;
   const pending = call(makeTask('hang'));
   const rejection = assert.rejects(pending);

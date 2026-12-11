@@ -20,7 +20,7 @@ try {
   pulse = setInterval(check, 150);
   process.once('SIGTERM', () => controller.abort());
   process.once('SIGINT', () => controller.abort());
-  const { result } = await executeTask(task, { signal: controller.signal, trace,
+  const { result } = await executeTask(task, { ...store.executionOptions(ticket.id), signal: controller.signal, trace,
     env: { DSH_TRACE_DIR: store.directory } });
   store.finish(id, result);
 } catch (error) {

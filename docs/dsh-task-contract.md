@@ -15,7 +15,7 @@ This contract is the local boundary between the primary agent and DeepSeek Harne
 
 ## Lifecycle
 
-The version 1.0 result vocabulary is `submitted`, `working`, `completed`, `failed`, and `canceled`. The original wrapper is synchronous, so intermediate states are recorded in `status_history` and it returns one final result object. The optional durable Ticket layer has separate persistent state including `interrupted`; see [durable tasks](durable-tasks.md). It preserves this result schema inside each Assignment.
+The version 1.0 result vocabulary is `submitted`, `working`, `completed`, `failed`, and `canceled`. The synchronous wrapper returns one final result while the shared Ticket queue persists assignment and acceptance history. The Ticket itself has a separate `interrupted` state. See [durable tasks](durable-tasks.md).
 
 `completed` means all of the following are true:
 
@@ -82,14 +82,12 @@ stdout/stderr together are limited to 16 MiB. Timeout/cancellation requests proc
 
 ## MCP adapter
 
-The stdio MCP server uses the official `@modelcontextprotocol/sdk` and calls the same Node `executeTask` as the PowerShell entry point. It exposes `delegate_to_deepseek`; arguments are the task object defined by `schemas/dsh-task.schema.json`, without an extra `task` wrapper. It returns text and `structuredContent`, with `isError: true` for failed/canceled tasks.
+The stdio MCP server uses the official `@modelcontextprotocol/sdk`. `delegate_to_deepseek` accepts a full 1.0 task or the same simplified fields as the builder, without a `task` wrapper. It returns text and `structuredContent`, with `isError: true` for failed/canceled tasks.
 
-No temporary task file or PowerShell subprocess is needed for MCP. Calls are serialized within one server; multiple servers/direct CLI calls are not coordinated. Timeout starts when DSH launches, excluding queue time. Set a client timeout longer than task timeout plus queue time. MCP cancellation aborts active work and skips queued canceled work. Closing stdin/ending the connection aborts all work. These are ordinary MCP calls, not persistent MCP/A2A task APIs.
+MCP and the PowerShell wrapper submit to the same executor when they share `DSH_TRACE_DIR`. The task timeout starts at DSH launch and defaults to 120 seconds. Set the MCP client timeout long enough for queue time and execution. Cancellation or disconnection of the synchronous submitter requests cancellation of its attempt. A caller waiting on a deduplicated submission can disconnect without canceling the original. The executor never retries automatically.
 
-The preceding paragraph describes synchronous `delegate_to_deepseek`. The new
-`submit_deepseek_task` instead persists a Ticket, returns immediately and runs
-in an independent executor. Its input uses simplified builder fields, not this
-full task envelope. Disconnecting its client does not cancel the Ticket. See
+Use `submit_deepseek_task` to return the Ticket immediately and let the work
+continue after disconnection. Its MCP input uses simplified builder fields. See
 [durable tasks](durable-tasks.md) for the complete tool set and CLI.
 
 Register it with the local Codex CLI from a terminal where `DEEPSEEK_RELAY_API_KEY` is already available:

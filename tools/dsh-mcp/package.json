@@ -9,8 +9,9 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test ../../tests/test-dsh-mcp.mjs ../../tests/test-observability.mjs ../../tests/test-tickets.mjs",
+    "test": "node --test ../../tests/test-dsh-mcp.mjs ../../tests/test-observability.mjs ../../tests/test-tickets.mjs ../../tests/test-controller.mjs",
     "tickets": "node tickets-cli.mjs",
+    "controller": "node controller-cli.mjs",
     "dashboard": "node dashboard-launcher.mjs"
   },
   "dependencies": {

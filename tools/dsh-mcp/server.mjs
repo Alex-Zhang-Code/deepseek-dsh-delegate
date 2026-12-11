@@ -1,12 +1,14 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { executeTask, taskSchema, resultSchema, validateResult, redact } from './task-runner.mjs';
-import { createTrace, recordVerification, traceDirectory } from './trace-store.mjs';
+import { resultSchema, validateResult, redact } from './task-runner.mjs';
+import { sanitize, traceDirectory } from './trace-store.mjs';
 import { ensureDashboard } from './dashboard-launcher.mjs';
-import { buildTask, builderSchema } from './task-builder.mjs';
+import { buildTask, builderSchema, delegationSchema } from './task-builder.mjs';
 import { TicketStore } from './ticket-store.mjs';
-import { submitTicket, ensureRuntime, verifyRun } from './ticket-service.mjs';
+import { submitTicket, ensureRuntime, verifyRun, waitForDelegation } from './ticket-service.mjs';
+import { ControllerStore, workflowSchema } from './controller-store.mjs';
+import { submitWorkflow } from './controller.mjs';
 
 const ticketIdSchema = { type: 'object', additionalProperties: false, required: ['ticket_id'],
   properties: { ticket_id: { type: 'string', minLength: 1 } } };
@@ -29,18 +31,30 @@ const ticketTools = [
   }],
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema,
   annotations: { readOnlyHint: /^(build|get|list)_/.test(name), destructiveHint: !/^(build|get|list|verify)_/.test(name), openWorldHint: name === 'submit_deepseek_task' } }));
+const workflowTools = [
+  ['submit_deepseek_workflow', 'Start an explicitly authorized bounded read-only workflow. DSH plans in the background; worker acceptance and final acceptance remain with the caller. No automatic retry.', workflowSchema],
+  ['get_deepseek_workflow', 'Read workflow rounds, child ticket IDs, limits and events.', { type: 'object', additionalProperties: false, required: ['workflow_id'], properties: { workflow_id: { type: 'string' } } }],
+  ['list_deepseek_workflows', 'List saved workflows and background controller health.', { type: 'object', additionalProperties: false }],
+  ['cancel_deepseek_workflow', 'Stop planning and request cancellation of this workflow children.', { type: 'object', additionalProperties: false, required: ['workflow_id'], properties: { workflow_id: { type: 'string' } } }],
+  ['verify_deepseek_workflow', 'Record final independent acceptance against the latest workflow revision.', {
+    type: 'object', additionalProperties: false, required: ['workflow_id', 'revision', 'verdict', 'reviewer', 'evidence'],
+    properties: { workflow_id: { type: 'string' }, revision: { type: 'integer', minimum: 1 }, verdict: { enum: ['passed', 'failed'] },
+      reviewer: { type: 'string', minLength: 1 }, evidence: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } } },
+  }],
+].map(([name, description, inputSchema]) => ({ name, description, inputSchema,
+  annotations: { readOnlyHint: /^(get|list)_/.test(name), destructiveHint: name.startsWith('cancel_'), openWorldHint: name.startsWith('submit_') } }));
 
 const server = new Server({ name: 'deepseek-dsh', version: '1.0.0' }, { capabilities: { tools: {} } });
 const shutdownController = new AbortController();
-let queue = Promise.resolve();
+const waiters = new Set();
 let closing = false;
 
 server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [{
   name: 'delegate_to_deepseek',
   description: 'Delegate a bounded task to local DeepSeek Harness and wait for a normalized result. '
     + 'Reads/writes are prompt constraints, not an OS sandbox. completed requires caller semantic verification. '
-    + 'No automatic retries. The timeout excludes time waiting in this server\'s serial queue.',
-  inputSchema: taskSchema,
+    + 'Accepts simplified builder fields or a version 1.0 task. Shares the durable executor queue. The execution timeout excludes queue time.',
+  inputSchema: delegationSchema,
   outputSchema: resultSchema,
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 }, {
@@ -51,9 +65,27 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [{
     reviewer: { type: 'string', minLength: 1 }, evidence: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
   } },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-}, ...ticketTools] }));
+}, ...ticketTools, ...workflowTools] }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+  if (workflowTools.some(tool => tool.name === request.params.name)) {
+    const name = request.params.name, args = request.params.arguments || {};
+    try {
+      let reply;
+      if (name === 'submit_deepseek_workflow') reply = await submitWorkflow(args);
+      else {
+        const store = new ControllerStore();
+        try {
+          if (name === 'get_deepseek_workflow') reply = store.workflow(args.workflow_id);
+          if (name === 'list_deepseek_workflows') reply = { workflows: store.workflows(), controller: store.controllerHealth() };
+          if (name === 'cancel_deepseek_workflow') reply = store.cancelWorkflow(args.workflow_id);
+          if (name === 'verify_deepseek_workflow') reply = store.verifyWorkflow(args.workflow_id, args.revision,
+            { verdict: args.verdict, reviewer: args.reviewer, evidence: args.evidence });
+        } finally { store.close(); }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(sanitize(reply)) }] };
+    } catch (error) { throw new McpError(ErrorCode.InvalidParams, sanitize(error.message)); }
+  }
   if (request.params.name === 'record_deepseek_verification') {
     try {
       const { run_id, ...verification } = request.params.arguments || {};
@@ -87,10 +119,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     throw new McpError(ErrorCode.InvalidParams, 'Unknown tool.');
   }
   const signal = AbortSignal.any([extra.signal, shutdownController.signal]);
-  const trace = createTrace(request.params.arguments);
-  const job = queue.then(() => executeTask(request.params.arguments, { signal, trace }));
-  queue = job.then(() => undefined, () => undefined);
-  const { result } = await job;
+  const job = waitForDelegation(request.params.arguments, { signal });
+  waiters.add(job);
+  const { result } = await job.finally(() => waiters.delete(job));
   if (!validateResult(result)) throw new McpError(ErrorCode.InternalError, 'Invalid normalized task result.');
   return {
     content: [{ type: 'text', text: JSON.stringify(result) }],
@@ -104,7 +135,7 @@ async function shutdown() {
   closing = true;
   shutdownController.abort();
   await server.close();
-  await queue;
+  await Promise.allSettled(waiters);
 }
 
 server.onclose = () => { void shutdown(); };

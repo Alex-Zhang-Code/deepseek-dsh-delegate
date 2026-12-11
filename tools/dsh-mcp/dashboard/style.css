@@ -9,3 +9,46 @@
 .review-checkbox input{flex-shrink:0;margin-top:3px}
 .badge.interrupted{color:#9d5630;background:#fae9df}
 .verification-actions{flex-wrap:wrap}
+/* Background workflows share the task panel and acceptance controls. */
+.workflows { margin: 16px 0; border-top: 1px solid #d8dee5; border-bottom: 1px solid #d8dee5; padding: 12px 0; }
+.workflow-row { width: 100%; display: grid; grid-template-columns: minmax(100px, 1fr) minmax(100px, 160px) 80px minmax(160px, 2fr); gap: 12px; text-align: left; align-items: center; padding: 10px 8px; background: transparent; color: inherit; border: 0; border-top: 1px solid #e8ecf0; cursor: pointer; }
+.workflow-row:hover { background: #eff6f1; }
+.workflow-row > * { min-width: 0; overflow-wrap: anywhere; }
+.workflow-rounds { padding-left: 24px; }
+.workflow-rounds h3 { font-size: 14px; margin: 16px 0 8px; }
+.workflow-rounds button { margin: 0 8px 8px 0; }
+@media (max-width: 700px) { .workflow-row { grid-template-columns: minmax(0, 1fr) minmax(90px, 140px); gap: 6px; } .workflow-goal { grid-column: 1 / -1; } }
+
+.task-list { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; min-height: 0; min-width: 0; }
+.categories { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.categories button, .pagination button { padding: 4px 6px; background: #fff; border: 1px solid #dce0e6; border-radius: 4px; font-size: 12px; }
+.categories button[aria-pressed="true"] { color: #246345; border-color: #8fb3a1; background: #e7f0ec; }
+.pagination { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px 0 0; }
+.pagination button:disabled { opacity: .45; cursor: default; }
+.log-path { user-select: all; overflow-wrap: anywhere; }
+.executor-status { display: flex; flex-wrap: wrap; column-gap: 18px; row-gap: 4px; }
+.row-bottom { flex-wrap: wrap; }
+.task-list .list-toolbar { margin-bottom: 10px; }
+.task-list .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+.filters .search { grid-column: 1 / -1; }
+.task-list .filters select { width: 100%; max-width: none; }
+#tasks, .detail { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.detail pre { max-height: none; overflow: visible; }
+#workflows { max-height: 16vh; overflow: auto; }
+@media (min-width: 651px) {
+  body { height: 100vh; height: 100dvh; min-height: 440px; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  header { height: 64px; }
+  main { width: 100%; min-height: 0; margin: 0 auto; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); }
+  .workflows { margin: 8px 0; padding: 8px 0; }
+  .workflows .list-toolbar { margin-bottom: 6px; }
+  .overview { padding: 12px 0; }
+  .workspace { min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .task-list { padding: 18px 16px 8px 0; }
+  .detail { padding: 18px 12px 24px 24px; }
+}
+@media (max-width: 650px) {
+  .workspace { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(270px, 2fr) minmax(180px, 3fr); height: 95vh; height: 95dvh; min-height: 450px; }
+  .task-list { padding: 12px 0 4px; }
+  #tasks { max-height: none; }
+  .detail { padding: 14px 4px 20px 0; }
+}

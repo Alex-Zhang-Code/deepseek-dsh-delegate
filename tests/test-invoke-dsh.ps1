@@ -12,11 +12,12 @@ try {
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $taskObject = Get-Content -LiteralPath $task -Raw -Encoding UTF8 | ConvertFrom-Json
     $taskObject.working_directory = $root
-    $taskJson = $taskObject | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($localTask, $taskJson, [System.Text.UTF8Encoding]::new($false))
     $env:DEEPSEEK_RELAY_API_KEY = 'offline-test-key'
     foreach ($scenario in @('success', 'unicode', 'failure', 'malformed')) {
-        $env:DSH_FAKE_SCENARIO = $scenario
+        $taskObject.task_id = "wrapper-$scenario"
+        $taskObject.metadata = @{ fixture_scenario = $scenario }
+        $taskJson = $taskObject | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($localTask, $taskJson, [System.Text.UTF8Encoding]::new($false))
         $nativeArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
             '-File', $wrapper, '-TaskFile', $localTask, '-DshPath', $fixture, '-IncludeEvents')
         $output = & $shell @nativeArgs

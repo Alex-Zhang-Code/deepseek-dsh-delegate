@@ -3,21 +3,28 @@
 Use `scripts/invoke-dsh.ps1` for shell delegation, or the registered MCP tool
 `delegate_to_deepseek`. Both use `tools/dsh-mcp/task-runner.mjs`.
 
+For explicitly requested bounded read-only workflows, read
+`docs/background-controller.md` and use `submit_deepseek_workflow` or
+`controller-cli.mjs submit --file ...`. Recover existing workflows first.
+The background DSH planner does not wake Codex. Inspect and independently
+accept worker tickets before continuation; record final workflow acceptance
+against the latest revision. Never retry controller-owned child tickets.
+
 For durable work use `build_deepseek_task` / `submit_deepseek_task`, then poll
 `get_deepseek_task` and record `verify_deepseek_task` with the latest assignment
 ID and evidence. Read `docs/durable-tasks.md`. On resume list existing Tickets
 before submitting replacements. An interrupted Ticket requires side-effect and
 process review before explicit retry/resolution; never auto-retry it. Separate
-workspace roots are required for parallel tasks. Sync/direct calls do not join
-durable workspace admission, so do not mix them with async writes in one root.
+workspace roots are required for parallel tasks. Synchronous and durable calls
+share workspace admission when using the same `DSH_TRACE_DIR`.
 
 For substantial work or context recovery, read `docs/delegation-policy.md`.
 Actually delegate separable routine work, preserve checkpoints for long tasks,
 and recover existing runs before starting replacements. This routing policy
 does not require a worker for simple questions or inseparable tasks.
 
-- Read `docs/dsh-task-contract.md` before forming a task. The input is the task
-  object itself, matching `schemas/dsh-task.schema.json`.
+- Read `docs/dsh-task-contract.md` before forming a task. Synchronous delegation
+  accepts simplified builder fields or a full task matching `schemas/dsh-task.schema.json`.
 - Delegate bounded routine work such as explanations, log summaries, document
   drafts or mechanical transformations. The primary agent owns architecture,
   complex debugging and final review.
@@ -32,8 +39,8 @@ does not require a worker for simple questions or inseparable tasks.
   acceptance criterion, file changes and relevant tests.
 - Do not automatically retry failed or canceled tasks. Determine whether they
   already caused side effects before deciding to rerun.
-- Calls are serialized per MCP server, not across all servers and CLI clients.
-  Keep caller timeout longer than task timeout plus any queue time.
+- Calls share the executor across MCP and CLI clients using the same
+  `DSH_TRACE_DIR`. Keep caller timeout longer than task timeout plus queue time.
 - Set `metadata.delegated_by` and, for child tasks, `metadata.parent_task_id`.
   After independent verification, submit the returned `observability.run_id`
   and evidence to `record_deepseek_verification`. A completed execution stays

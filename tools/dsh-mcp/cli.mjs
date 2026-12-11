@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { executeTask, failureResult } from './task-runner.mjs';
+import { failureResult } from './task-runner.mjs';
+import { waitForDelegation } from './ticket-service.mjs';
 
 let outcome;
 try {
@@ -14,11 +16,18 @@ try {
   const controller = new AbortController();
   process.once('SIGINT', () => controller.abort());
   process.once('SIGTERM', () => controller.abort());
-  outcome = await executeTask(task, {
-    dshPath: values['dsh-path'], dshHome: values['dsh-home'],
-    timeoutSeconds: values['timeout-seconds'] === undefined ? undefined : Number(values['timeout-seconds']),
-    includeEvents: values['include-events'], signal: controller.signal,
-  });
+  const timeoutSeconds = values['timeout-seconds'] === undefined ? undefined : Number(values['timeout-seconds']);
+  if (timeoutSeconds !== undefined && (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 300)) {
+    outcome = failureResult(task, 'validation', 'INVALID_TIMEOUT', 'Timeout must be an integer between 1 and 300 seconds.');
+  } else {
+    const execution = {
+      ...(values['dsh-path'] ? { dshPath: path.resolve(values['dsh-path']) } : {}),
+      ...(values['dsh-home'] ? { dshHome: path.resolve(values['dsh-home']) } : {}),
+      ...(values['include-events'] ? { includeEvents: true } : {}),
+    };
+    outcome = await waitForDelegation(timeoutSeconds === undefined ? task : { ...task, timeout_seconds: timeoutSeconds },
+      { source: 'cli', execution, signal: controller.signal });
+  }
 } catch (error) {
   outcome = failureResult(null, 'validation', 'INVALID_TASK_INPUT', error.message);
 }

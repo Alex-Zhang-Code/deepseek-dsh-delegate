@@ -72,4 +72,8 @@ These instructions and checkpoints improve recovery but are still interpreted
 by a model. Strict enforcement needs an external workflow controller that
 creates required worker steps and refuses completion until their execution
 and acceptance evidence exist. MCP registration and a dashboard alone do not
-provide that enforcement. No such mandatory controller is currently installed.
+provide that enforcement. Ordinary Codex work has no mandatory controller.
+An optional controller for explicitly submitted bounded read-only workflows is
+available; see `background-controller.md`. It enforces its own workflow gates,
+not a requirement that all ordinary Codex work delegate. It uses DSH for planning
+and cannot wake an inactive Codex conversation.

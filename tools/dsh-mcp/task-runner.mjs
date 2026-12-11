@@ -64,6 +64,10 @@ export function failureResult(task, stage, code, message, exitCode = 2) {
   return finish(initialResult(task), 'failed', { stage, code, message }, exitCode);
 }
 
+export function canceledResult(task) {
+  return finish(initialResult(task), 'canceled', { stage: 'dsh', code: 'CANCELED', message: 'Canceled while waiting for the ticket.' }, 130);
+}
+
 function isFullPath(value) {
   return process.platform === 'win32'
     ? /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value)
