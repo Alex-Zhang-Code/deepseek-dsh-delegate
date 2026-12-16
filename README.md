@@ -25,6 +25,26 @@ is recorded under ignored `local/observability/` by default. See
 [observability and optional Langfuse export](docs/observability.md) for setup,
 recorded content and `record_deepseek_verification` usage.
 
+### Optional local Git checkpoints
+
+After installing dependencies, run `node tools/dsh-mcp/git-milestone.mjs --install`
+from this repository to install a local post-commit hook. It requires the
+default hooks directory and leaves any existing post-commit hook untouched.
+The hook runs the checked-out Node script, so use it only with trusted branches.
+It expects Engram 3.7.2 in the sibling `engram` folder with its database in
+`engram/data`. Override these locations with absolute paths in `ENGRAM_BIN`
+and `ENGRAM_DATA_DIR` in the environment of the Git client.
+
+When Engram identifies this checkout as `deepseek-dsh-delegate`, the hook
+upserts a project observation keyed by commit SHA. It saves the timestamp,
+changed path count and fixed categories relative to the first parent.
+It excludes filenames, messages, diffs, author identity and prompts.
+Cloud autosync is off for the hook process. A failed save warns and leaves
+the commit intact. Run `node tools/dsh-mcp/git-milestone.mjs --save` to
+record HEAD manually. Set `DSH_GIT_MEMORY=0` to skip the hook or remove the
+installed `.git/hooks/post-commit` to uninstall it. For decisions, test
+evidence and uncommitted progress, keep a separate project handoff in Engram.
+
 ## Requirements
 
 - Node.js 22.13 or newer, including npm (built-in SQLite for durable tasks).
