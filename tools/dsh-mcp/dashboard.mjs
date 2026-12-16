@@ -6,6 +6,8 @@ import { parseArgs } from 'node:util';
 import { indexRuns, listRuns, readRun, runLogPath, sanitize, traceDirectory } from './trace-store.mjs';
 import { ensureRuntime, verifyRun } from './ticket-service.mjs';
 import { ControllerStore } from './controller-store.mjs';
+import { coordinationStatus, currentTicketStatus, resumeCoordination, workflowProgress } from './coordination.mjs';
+import { memoryFile, readMemories } from './memory-store.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const json = (res, code, value) => {
@@ -13,7 +15,7 @@ const json = (res, code, value) => {
   res.end(JSON.stringify(value));
 };
 
-export function createDashboard({ directory = traceDirectory(), port = 8766 } = {}) {
+export function createDashboard({ directory = traceDirectory(), port = 8766, memory = memoryFile() } = {}) {
   directory = path.resolve(directory);
   const runCache = new Map();
   const server = http.createServer(async (req, res) => {
@@ -26,16 +28,32 @@ export function createDashboard({ directory = traceDirectory(), port = 8766 } = 
       if (!hosts.has(req.headers.host)) return json(res, 403, { error: 'Localhost host required.' });
       const origin = req.headers.origin;
       if (origin && ![...hosts].some(host => origin === `http://${host}`)) return json(res, 403, { error: 'Cross-origin requests are denied.' });
-      store = new ControllerStore(directory);
       const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/api/memories') {
+        if (req.method !== 'GET') return json(res, 405, { error: 'Read only.' });
+        try { return json(res, 200, readMemories(memory, url.searchParams)); }
+        catch { return json(res, 503, { error: '无法读取 Engram 记忆库，请检查数据库路径和版本。' }); }
+      }
+      store = new ControllerStore(directory);
       if (req.method === 'GET' && url.pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
-      if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { service: 'dsh-observatory', version: 4, directory, executor: store.health(), controller: store.controllerHealth() });
+      if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { service: 'dsh-observatory', version: 6, directory, executor: store.health(), controller: store.controllerHealth() });
+      if (req.method === 'GET' && url.pathname === '/api/coordination') return json(res, 200, coordinationStatus(store));
+      const sameOrigin = origin && req.headers['x-dsh-request'] === 'dashboard' &&
+        req.headers['content-type']?.startsWith('application/json');
+      const resumeMatch = /^\/api\/coordination\/resume\/(executor|controller)$/.exec(url.pathname);
+      if (req.method === 'POST' && resumeMatch) {
+        if (!sameOrigin) return json(res, 403, { error: 'Same-origin JSON request required.' });
+        return json(res, 200, await resumeCoordination(store, resumeMatch[1]));
+      }
       if (req.method === 'GET' && url.pathname === '/api/history') {
         return json(res, 200, history(store, directory, runCache, url.searchParams));
       }
       if (req.method === 'GET' && url.pathname === '/api/workflows') return json(res, 200, { workflows: store.workflows(), controller: store.controllerHealth() });
       const workflowMatch = /^\/api\/workflows\/([A-Za-z0-9._-]+)(?:\/(cancel|verification))?$/.exec(url.pathname);
-      if (workflowMatch && req.method === 'GET' && !workflowMatch[2]) return json(res, 200, store.workflow(workflowMatch[1]));
+      if (workflowMatch && req.method === 'GET' && !workflowMatch[2]) {
+        const workflow = store.workflow(workflowMatch[1]);
+        return json(res, 200, { ...workflow, progress: workflowProgress(store, workflow) });
+      }
       if (workflowMatch?.[2] && req.method === 'POST') {
         if (!origin || req.headers['x-dsh-request'] !== 'dashboard' || !req.headers['content-type']?.startsWith('application/json')) {
           return json(res, 403, { error: 'Same-origin JSON request required.' });
@@ -50,7 +68,8 @@ export function createDashboard({ directory = traceDirectory(), port = 8766 } = 
       const ticketMatch = /^\/api\/tickets\/([A-Za-z0-9._-]+)(?:\/(cancel|retry|resolve|verification))?$/.exec(url.pathname);
       if (ticketMatch && req.method === 'GET' && !ticketMatch[2]) {
         const ticket = store.get(ticketMatch[1]);
-        return json(res, 200, { ...ticket, store_path: path.join(directory, 'tickets.sqlite') });
+        return json(res, 200, { ...ticket, issue: currentTicketStatus(store, ticket.id).issue,
+          store_path: path.join(directory, 'tickets.sqlite') });
       }
       if (ticketMatch?.[2] && req.method === 'POST') {
         if (!origin || req.headers['x-dsh-request'] !== 'dashboard' || !req.headers['content-type']?.startsWith('application/json')) {
@@ -90,6 +109,7 @@ export function createDashboard({ directory = traceDirectory(), port = 8766 } = 
       const assets = {
         '/': ['dashboard/index.html', 'text/html; charset=utf-8'],
         '/app.js': ['dashboard/app.js', 'text/javascript; charset=utf-8'],
+        '/memory.js': ['dashboard/memory.js', 'text/javascript; charset=utf-8'],
         '/style.css': ['dashboard/style.css', 'text/css; charset=utf-8'],
         '/lucide.js': ['node_modules/lucide/dist/umd/lucide.js', 'text/javascript; charset=utf-8'],
       };

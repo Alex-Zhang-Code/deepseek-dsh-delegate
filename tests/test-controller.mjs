@@ -8,6 +8,10 @@ import { ControllerStore } from '../tools/dsh-mcp/controller-store.mjs';
 import { createDashboard } from '../tools/dsh-mcp/dashboard.mjs';
 import { ensureController } from '../tools/dsh-mcp/controller.mjs';
 import { processAlive } from '../tools/dsh-mcp/ticket-store.mjs';
+import { coordinationStatus, resumeCoordination, workflowProgress } from '../tools/dsh-mcp/coordination.mjs';
+import { buildTask } from '../tools/dsh-mcp/task-builder.mjs';
+import { failureResult } from '../tools/dsh-mcp/task-runner.mjs';
+import { executeWithAdapter } from '../tools/dsh-mcp/agent-adapters.mjs';
 import { Client } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../tools/dsh-mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
 
@@ -89,6 +93,9 @@ test('worker completion needs acceptance and reopen keeps the same planner and w
   const worker = finish(store, 'fixture evidence');
   store.advanceWorkflow(id);
   assert.equal(store.workflow(id).state.status, 'awaiting_acceptance');
+  const pending = workflowProgress(store, store.workflow(id))[0];
+  assert.deepEqual(pending.workers[0].depends_on, [first.ticket_id]);
+  assert.equal(pending.workers[0].issue.code, 'awaiting_acceptance');
   const reopened = new ControllerStore(directory);
   try {
     reopened.advanceWorkflow(id);
@@ -101,6 +108,7 @@ test('worker completion needs acceptance and reopen keeps the same planner and w
     reopened.advanceWorkflow(id);
   } finally { reopened.close(); }
   const planner = store.get(store.workflow(id).state.rounds[1].planner);
+  assert.deepEqual(workflowProgress(store, store.workflow(id))[1].planner.depends_on, [worker.ticket_id]);
   assert.match(planner.task.context, /fixture evidence/);
   finish(store, { action: 'finish', reason: 'Evidence used.', summary: 'Final fixture.' });
   store.advanceWorkflow(id);
@@ -112,6 +120,109 @@ test('worker completion needs acceptance and reopen keeps the same planner and w
   store.verify(worker.ticket_id, worker.assignment_id, { ...accept, verdict: 'failed' });
   assert.equal(store.workflow(id).state.status, 'blocked');
   assert.equal(store.workflow(id).state.acceptance.verdict, 'failed');
+});
+
+test('coordination distinguishes stale processes, confirmed timeouts and workspace blocks without replay', async t => {
+  const { store, input, directory } = setup(t);
+  const submit = task_id => store.submit(buildTask({ task_id, objective: 'Inspect supplied context.',
+    working_directory: directory, acceptance_criteria: input.acceptance_criteria, metadata: { delegated_by: 'another-primary' } }));
+  const first = submit('first');
+  const claim = store.claim();
+  store.attach(claim.assignment_id, process.pid);
+  const stale = new Date(Date.now() - 15000).toISOString();
+  store.heartbeat(3);
+  store.db.prepare('UPDATE runtime SET heartbeat=?').run(stale);
+  store.db.prepare('UPDATE assignments SET heartbeat=? WHERE id=?').run(stale, claim.assignment_id);
+  assert.equal(store.health().state, 'stale');
+  assert.equal(coordinationStatus(store).issues.find(item => item.id === first.id).code, 'supervisor_stale');
+  await assert.rejects(resumeCoordination(store, 'executor'), /stale processes/);
+  store.finish(claim.assignment_id, { status: 'failed', error: { code: 'TIMEOUT', message: 'Cleaned up.' } });
+  assert.equal(coordinationStatus(store).issues.find(item => item.id === first.id).code, 'timeout');
+  const second = submit('second'), next = store.claim();
+  store.finish(next.assignment_id, { status: 'failed', error: { code: 'PROCESS_CLEANUP_FAILED', message: 'Check process.' } });
+  const third = submit('third');
+  const owner = coordinationStatus(store, 'another-primary');
+  assert.ok(owner.issues.some(item => item.id === second.id && item.code === 'interrupted'));
+  assert.ok(owner.issues.some(item => item.id === third.id && item.code === 'workspace_review' && item.blocker_id === second.id));
+  assert.equal(coordinationStatus(store, 'different-primary').count, 0);
+  assert.equal(store.get(second.id).assignments.length, 1);
+  assert.equal(store.claim(), null);
+});
+
+test('recovering an offline controller continues its saved ticket without resubmitting', async t => {
+  const { store, input, directory } = setup(t);
+  store.createWorkflow(input);
+  store.advanceWorkflow(input.workflow_id);
+  const saved = store.workflow(input.workflow_id).state.rounds[0].planner;
+  const env = { ...process.env, DSH_TRACE_DIR: directory, DSH_TRACE_ENABLED: '0', DEEPSEEK_RELAY_API_KEY: 'offline-key',
+    DEEPSEEK_DSH_PATH: path.join(root, 'tests/fixtures/fake-dsh.mjs'), DSH_FAKE_WORKFLOW: '1',
+    LANGFUSE_BASE_URL: '', LANGFUSE_PUBLIC_KEY: '', LANGFUSE_SECRET_KEY: '' };
+  assert.equal(coordinationStatus(store).recovery.controller, true);
+  const controller = await resumeCoordination(store, 'controller', env);
+  assert.equal((await resumeCoordination(store, 'controller', env)).pid, controller.pid);
+  const result = await until(() => store.get(saved).status === 'completed', 'original planner completed');
+  assert.equal(result, true);
+  assert.equal(store.workflow(input.workflow_id).state.rounds[0].planner, saved);
+  assert.equal(store.get(saved).assignments.length, 1);
+});
+
+test('MCP primary can discover and select a registered worker adapter and accept its assignment', async t => {
+  const { store, directory, input } = setup(t);
+  const filename = path.join(directory, 'fixture-adapter.mjs');
+  const fixture = failureResult({ task_id: 'fixture' }, 'launch', 'FIXTURE', 'Fixture template.').result;
+  fs.writeFileSync(filename, `export const adapterVersion = 1;
+export async function execute(task) {
+  return { ...${JSON.stringify(fixture)}, task_id: task.task_id, status: 'completed', error: null,
+    final_text: 'fixture adapter evidence', protocol: { ...${JSON.stringify(fixture.protocol)}, passed: true },
+    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+    verification: { protocol: 'passed', output_format: 'passed', semantic: 'required_by_caller', acceptance_criteria: task.acceptance_criteria } };
+}`);
+  const env = { ...process.env, DSH_AGENT_ADAPTERS: JSON.stringify({ fixture: filename }),
+    DSH_TRACE_DIR: directory, DSH_TRACE_ENABLED: '1', DSH_DASHBOARD_AUTO_START: '0',
+    DEEPSEEK_RELAY_API_KEY: '', LANGFUSE_BASE_URL: '' };
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'tools/dsh-mcp/server.mjs')], env, stderr: 'pipe' });
+  transport.stderr.on('data', () => {});
+  const client = new Client({ name: 'alternate-primary', version: '1.0.0' });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const call = async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  assert.deepEqual((await call('list_agent_adapters')).adapter_ids, ['deepseek-harness', 'fixture']);
+  const task = { task_id: 'alternate-worker-test', objective: 'Summarize supplied context.', working_directory: directory,
+    acceptance_criteria: input.acceptance_criteria, adapter_id: 'fixture', metadata: { delegated_by: 'alternate-primary' } };
+  await assert.rejects(call('submit_agent_task', { ...task, adapter_id: 'unknown' }), /AGENT_ADAPTER_UNAVAILABLE/);
+  await assert.rejects(call('submit_agent_task', { ...task, mode: 'workspace_write', allowed_paths: [directory] }), /require read_only/);
+  const ticket = await call('submit_agent_task', task);
+  await until(() => store.get(ticket.id).status === 'completed', 'alternate adapter completed');
+  const completed = await call('get_agent_task', { ticket_id: ticket.id });
+  assert.equal(completed.assignments[0].result.final_text, 'fixture adapter evidence');
+  const trace = fs.readFileSync(path.join(directory, `${completed.assignments[0].run_id}.jsonl`), 'utf8');
+  assert.equal(JSON.parse(trace.split('\n')[0]).assigned_to, 'fixture');
+  assert.equal((await call('get_agent_coordination', { initiator_id: 'alternate-primary' })).issues[0].code, 'awaiting_acceptance');
+  assert.equal((await call('verify_agent_task', { ticket_id: ticket.id, assignment_id: completed.current_assignment, ...accept })).verdict, 'passed');
+  assert.equal((await call('get_agent_coordination', { initiator_id: 'alternate-primary' })).count, 0);
+  await client.close();
+});
+
+test('adapter timeout requires confirmed cleanup before releasing its workspace', async t => {
+  const { directory, input } = setup(t);
+  const filename = path.join(directory, 'timeout-adapter.mjs');
+  fs.writeFileSync(filename, `export const adapterVersion = 1;
+export async function execute(task, { signal }) {
+  const hold = setTimeout(() => {}, 10000);
+  await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  clearTimeout(hold);
+  return { status: 'completed' };
+}`);
+  const original = process.env.DSH_AGENT_ADAPTERS;
+  t.after(() => {
+    if (original === undefined) delete process.env.DSH_AGENT_ADAPTERS;
+    else process.env.DSH_AGENT_ADAPTERS = original;
+  });
+  process.env.DSH_AGENT_ADAPTERS = JSON.stringify({ timeout: filename });
+  const task = buildTask({ task_id: 'timeout-adapter', objective: input.objective, working_directory: directory,
+    acceptance_criteria: input.acceptance_criteria, adapter_id: 'timeout', timeout_seconds: 1 });
+  const { result } = await executeWithAdapter(task, { signal: new AbortController().signal });
+  assert.equal(result.error.code, 'PROCESS_CLEANUP_FAILED');
 });
 
 for (const outcome of ['failed', 'canceled', 'interrupted', 'rejected']) {
@@ -193,7 +304,9 @@ test('workflow dashboard rejects foreign/stale mutations and cancellation cancel
   const response = await fetch(`${base}/api/workflows`), data = await response.json();
   assert.equal(data.workflows[0].id, input.workflow_id);
   const url = `${base}/api/workflows/${input.workflow_id}`;
-  assert.equal((await fetch(url)).status, 200);
+  assert.equal((await (await fetch(url)).json()).progress[0].planner.id, data.workflows[0].state.rounds[0].planner);
+  assert.equal((await (await fetch(`${base}/api/coordination`)).json()).recovery.controller, true);
+  assert.equal((await fetch(`${base}/api/coordination/resume/controller`, { method: 'POST', body: '{}' })).status, 403);
   assert.equal((await fetch(`${url}/cancel`, { method: 'POST', body: '{}' })).status, 403);
   const headers = { Origin: base, 'Content-Type': 'application/json', 'X-DSH-Request': 'dashboard' };
   assert.equal((await fetch(`${url}/verification`, { method: 'POST', headers,

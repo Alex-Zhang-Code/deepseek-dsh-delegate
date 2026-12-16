@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import Ajv2020 from 'ajv/dist/2020.js';
-import { TicketStore, processAlive } from './ticket-store.mjs';
+import { TicketStore, processAlive, serviceHealth } from './ticket-store.mjs';
+import { adapterIdPattern, assertAdapter } from './agent-adapters.mjs';
 import { buildTask } from './task-builder.mjs';
 import { canonicalPath } from './task-runner.mjs';
 import { sanitize } from './trace-store.mjs';
@@ -20,6 +21,9 @@ export const workflowSchema = {
     max_total_tokens: { type: 'integer', minimum: 1, maximum: 1000000 },
     max_duration_seconds: { type: 'integer', minimum: 10, maximum: 86400 },
     task_timeout_seconds: { type: 'integer', minimum: 1, maximum: 300 },
+    initiator_id: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,64}$' },
+    planner_adapter: { type: 'string', pattern: adapterIdPattern },
+    worker_adapter: { type: 'string', pattern: adapterIdPattern },
   },
 };
 const workerSchema = {
@@ -103,6 +107,8 @@ export class ControllerStore extends TicketStore {
         if (old.config !== body) throw new Error('WORKFLOW_CONFLICT: choose a new workflow_id.');
         return { ...this.workflow(config.workflow_id), deduplicated: true };
       }
+      if (config.planner_adapter) assertAdapter(config.planner_adapter);
+      if (config.worker_adapter) assertAdapter(config.worker_adapter);
       const state = { status: 'planning', rounds: [], total_tokens: 0, reason: '', summary: '', acceptance: { verdict: 'pending' } };
       const timestamp = at();
       this.db.prepare('INSERT INTO workflows VALUES (?,?,?,?,?,?)').run(config.workflow_id, body, JSON.stringify(state), 1, timestamp, timestamp);
@@ -150,13 +156,14 @@ export class ControllerStore extends TicketStore {
       }
       workflow.state.acceptance = sanitize({ ...verification, at: at() });
       workflow.state.status = verification.verdict === 'passed' ? 'completed' : 'blocked';
+      if (verification.verdict === 'failed') workflow.state.reason = 'Final acceptance rejected. Inspect the recorded evidence.';
       this.saveWorkflow(workflow, 'final_verification', verification);
       return this.workflow(id);
     });
   }
   controllerHealth() {
     const row = this.db.prepare('SELECT * FROM controller_runtime WHERE id=1').get();
-    return { ...row, alive: Boolean(row && processAlive(row.pid) && Date.now() - Date.parse(row.heartbeat) < 10000) };
+    return serviceHealth(row);
   }
   acquireController() {
     return this.tx(() => {
@@ -188,7 +195,8 @@ export class ControllerStore extends TicketStore {
         ],
         decision_schema: decisionSchema }),
       forbidden_actions: [...new Set([...restrictions, ...config.forbidden_actions])], acceptance_criteria: ['JSON decision passes the controller schema and fixed workflow limits. This is structural validation only.'],
-      timeout_seconds: config.task_timeout_seconds, metadata: { delegated_by: 'dsh-controller', parent_task_id: workflow.id, role: 'planner' } });
+      timeout_seconds: config.task_timeout_seconds, ...(config.planner_adapter ? { adapter_id: config.planner_adapter } : {}),
+      metadata: { delegated_by: 'dsh-controller', parent_task_id: workflow.id, role: 'planner' } });
   }
   childId(id, round, role) { return `ctl-${createHash('sha256').update(id).digest('hex').slice(0, 24)}-r${round}-${role}`; }
   advanceWorkflow(id, timestamp = Date.now()) {
@@ -238,6 +246,7 @@ export class ControllerStore extends TicketStore {
                 accepted_results: this.acceptedWorkers(workflow).map(ticket => ({ ticket_id: ticket.id,
                   result: ticket.assignments.at(-1)?.result?.final_text?.slice(0, 6000) })) }),
               forbidden_actions: [...new Set([...restrictions, ...config.forbidden_actions])], timeout_seconds: config.task_timeout_seconds,
+              ...(config.worker_adapter ? { adapter_id: config.worker_adapter } : {}),
               metadata: { delegated_by: 'dsh-controller', parent_task_id: workflow.id, role: 'worker', round: state.rounds.length } });
             return this.submit(task).id;
           });

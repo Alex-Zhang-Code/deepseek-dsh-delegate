@@ -8,7 +8,15 @@ same task runner, JSON task contract and normalized result.
 Caller -> PowerShell or MCP -> shared runner -> DSH headless -> configured model
 ```
 
-## Task dashboard
+## Agent Workbench
+
+The local workbench at `http://127.0.0.1:8766/` includes task history,
+workflows and a read-only Engram view at `/#memory`. The memory view reads
+the local Engram 3.7.2 SQLite schema. Set `ENGRAM_DATA_DIR` in the dashboard
+process to select the folder containing `engram.db`. The default is
+`../engram/data` relative to this repository. Project, global and summary
+records are visible to local dashboard users. Personal observations and
+raw prompts are excluded. The task view also works without Engram.
 
 Run `powershell.exe -NoProfile -File .\scripts\start-dashboard.ps1` to open a
 local task center (normally `http://127.0.0.1:8766`). It shows handoffs,
@@ -152,6 +160,8 @@ observed-token limits, and requires separate final acceptance. Workflows and
 round links appear in the dashboard. Submit with `submit_deepseek_workflow` or
 `node tools/dsh-mcp/controller-cli.mjs submit --file ...`.
 It does not wake an inactive Codex conversation or automatically retry failures.
+See [agent integration](docs/agent-integration.md) for the workflow task tree,
+pending work on resume, and local adapters for other planners and workers.
 
 ## Tests
 

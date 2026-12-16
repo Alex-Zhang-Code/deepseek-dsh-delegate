@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { assertTask } from './task-builder.mjs';
 import { canonicalPath, redact } from './task-runner.mjs';
 import { sanitize, traceDirectory } from './trace-store.mjs';
+import { assertAdapter, registeredAdapters } from './agent-adapters.mjs';
 
 const now = () => new Date().toISOString();
 const decode = value => value ? JSON.parse(value) : null;
@@ -13,6 +14,11 @@ const stable = value => JSON.stringify(value, (_, item) => item && typeof item =
 export function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+}
+export function serviceHealth(row) {
+  const running = processAlive(row?.pid);
+  const alive = running && Date.now() - Date.parse(row.heartbeat) < 10000;
+  return { ...row, alive, state: alive ? 'online' : running ? 'stale' : 'offline' };
 }
 function overlaps(left, right) {
   if (process.platform === 'win32') { left = left.toLowerCase(); right = right.toLowerCase(); }
@@ -96,6 +102,7 @@ export class TicketStore {
         }
         return { ...this.get(existing.id), deduplicated: true };
       }
+      if (task.adapter_id) assertAdapter(task.adapter_id, task.mode);
       const id = randomUUID(), at = now();
       this.db.prepare('INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?)')
         .run(id, task.task_id, fingerprint, body, 'submitted', null, at, at);
@@ -147,8 +154,7 @@ export class TicketStore {
     });
   }
   health() {
-    const runtime = this.db.prepare('SELECT * FROM runtime WHERE id=1').get();
-    return { ...runtime, alive: Boolean(runtime && processAlive(runtime.pid) && Date.now() - Date.parse(runtime.heartbeat) < 10000) };
+    return serviceHealth(this.db.prepare('SELECT * FROM runtime WHERE id=1').get());
   }
   recover({ launchGraceMs = 30000 } = {}) {
     return this.tx(() => {
@@ -169,19 +175,15 @@ export class TicketStore {
       return this.db.prepare('DELETE FROM runtime WHERE id=1 AND pid=?').run(process.pid).changes > 0;
     });
   }
-  claim(maxWorkers = 1) {
+  claim(maxWorkers = 1, registry) {
     if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 4) throw new Error('workers must be 1..4.');
     return this.tx(() => {
-      const active = this.db.prepare("SELECT task,status FROM tickets WHERE status IN ('working','interrupted')").all();
+      const active = this.reservations();
       if (active.filter(row => row.status === 'working').length >= maxWorkers) return null;
       const queued = this.db.prepare("SELECT * FROM tickets WHERE status='submitted' ORDER BY created_at,id").all();
       for (const row of queued) {
         const task = decode(row.task);
-        try {
-          assertTask(task);
-          if (!this.workflowAdmits(task)) continue;
-          if (active.some(item => conflicting(task, decode(item.task)))) continue;
-        } catch { continue; } // Invalid/moved workspaces remain visible and cancellable.
+        if (this.admissionBlock(task, active, registry)) continue;
         const id = randomUUID(), at = now();
         const count = this.db.prepare('SELECT COUNT(*) AS n FROM assignments WHERE ticket_id=?').get(row.id).n;
         this.db.prepare('INSERT INTO assignments(id,ticket_id,number,status,started_at) VALUES (?,?,?,?,?)')
@@ -192,6 +194,27 @@ export class TicketStore {
       }
       return null;
     });
+  }
+  reservations() {
+    return this.db.prepare("SELECT id,task,status FROM tickets WHERE status IN ('working','interrupted')")
+      .all().map(row => ({ ...row, task: decode(row.task) }));
+  }
+  admissionBlock(task, active, registry) {
+    try { assertTask(task); }
+    catch (error) { return { code: 'invalid_scope', detail: sanitize(error.message) }; }
+    if (task.adapter_id) {
+      try { assertAdapter(task.adapter_id, task.mode, registry ?? registeredAdapters()); }
+      catch (error) { return { code: 'adapter_unavailable', detail: sanitize(error.message) }; }
+    }
+    if (!this.workflowAdmits(task)) return { code: 'workflow_gate' };
+    for (const item of active) {
+      try {
+        if (conflicting(task, item.task)) return {
+          code: item.status === 'interrupted' ? 'workspace_review' : 'workspace_busy', blocker_id: item.id,
+        };
+      } catch { return { code: 'workspace_review', blocker_id: item.id }; }
+    }
+    return null;
   }
   attach(assignmentId, pid) {
     return this.tx(() => {

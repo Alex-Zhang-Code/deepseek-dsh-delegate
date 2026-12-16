@@ -1,11 +1,21 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH 任务中心</title><link rel="stylesheet" href="/style.css"><script defer src="/lucide.js"></script><script defer src="/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent 工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/lucide.js"></script><script defer src="/app.js"></script><script defer src="/memory.js"></script></head>
 <body>
-  <header><div class="brand"><span class="brand-icon"><i data-lucide="workflow"></i></span><div><h1>DSH 任务中心</h1><span class="muted">Agent operations</span></div></div><div class="connection"><span id="connection-dot" class="dot"></span><span id="connection">连接中</span><button id="refresh" class="icon-button" title="刷新" aria-label="刷新"><i data-lucide="refresh-cw"></i></button></div></header>
-  <main>
+  <header>
+    <div class="brand"><span class="brand-icon"><i data-lucide="panels-top-left"></i></span><h1>Agent 工作台</h1></div>
+    <nav class="views" aria-label="工作台视图">
+      <a href="#tasks"><i data-lucide="list-checks"></i>任务中心</a>
+      <a href="#workflows"><i data-lucide="workflow"></i>工作流</a>
+      <a href="#memory"><i data-lucide="library"></i>记忆中心</a>
+    </nav>
+    <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection">连接中</span><button id="refresh" class="icon-button" title="刷新" aria-label="刷新"><i data-lucide="refresh-cw"></i></button></div>
+  </header>
+  <main id="operations" aria-label="DSH 任务和流程">
     <div id="executor" class="executor-status" role="status"></div>
-    <section class="workflows" aria-label="后台流程"><div class="list-toolbar"><h2>后台流程</h2><span id="controller" class="muted" role="status"></span></div><div id="workflows"></div></section>
+    <section class="workflows" aria-label="后台流程"><div class="list-toolbar"><h2>后台流程</h2><span id="controller" class="muted" role="status"></span></div><div id="workflows"></div>
+      <details class="coordination"><summary id="coordination-count">待处理事项</summary><div id="recovery"></div><ul id="coordination-issues"></ul></details>
+    </section>
     <section class="overview" aria-label="任务概况"><div><span>全部任务</span><strong id="total">0</strong></div><div><span>执行中</span><strong id="active">0</strong></div><div><span>待验收</span><strong id="pending">0</strong></div><div><span>失败</span><strong id="failed">0</strong></div></section>
     <section class="workspace">
       <section class="task-list" aria-labelledby="queue-title">
@@ -30,5 +40,26 @@
       <section class="detail" id="detail" aria-label="任务详情" tabindex="0"><div class="empty"><i data-lucide="inbox"></i><h2>暂无任务记录</h2></div></section>
     </section>
   </main>
-  <template id="detail-template"><div class="detail-header"><div><div id="run-label" class="eyebrow"></div><h2 id="task-title"></h2></div><span id="task-status" class="badge"></span></div><p id="objective" class="objective"></p><div class="handoff"><span id="caller"></span><i data-lucide="arrow-right"></i><span>DeepSeek Harness</span><i data-lucide="arrow-right"></i><span>结果验收</span></div><dl class="metadata" id="metadata"></dl><div id="ticket-controls"></div><div class="tabs" role="tablist"><button data-tab="timeline" class="selected" role="tab">执行记录</button><button data-tab="result" role="tab">返回结果</button><button data-tab="acceptance" role="tab">验收</button></div><div id="tab-content"></div></template>
+  <main id="memory-view" hidden aria-label="记忆中心">
+    <div class="memory-toolbar">
+      <h2>记忆中心</h2><span class="readonly"><i data-lucide="lock-keyhole"></i>Engram · 只读</span>
+      <span id="memory-count" role="status"></span>
+    </div>
+    <section class="workspace">
+      <section class="task-list memory-list" aria-label="记忆列表">
+        <label class="search"><i data-lucide="search"></i><input type="search" id="memory-search" aria-label="搜索记忆" placeholder="搜索标题或正文" maxlength="256"></label>
+        <select id="memory-project" aria-label="筛选项目"><option value="">全部项目</option></select>
+        <div id="memory-kinds" class="categories" role="group" aria-label="记忆范围">
+          <button data-kind="" aria-pressed="true">全部</button><button data-kind="project" aria-pressed="false">项目记忆</button>
+          <button data-kind="global" aria-pressed="false">全局记忆</button><button data-kind="summary" aria-pressed="false">历史摘要</button>
+        </div>
+        <div id="memories" tabindex="0"></div>
+        <nav class="pagination" aria-label="记忆分页">
+          <button id="memory-prev" disabled>上一页</button><span id="memory-page" class="muted">1 / 1</span><button id="memory-next" disabled>下一页</button>
+        </nav>
+      </section>
+      <section class="detail" id="memory-detail" aria-label="记忆详情" tabindex="0"></section>
+    </section>
+  </main>
+  <template id="detail-template"><div class="detail-header"><div><div id="run-label" class="eyebrow"></div><h2 id="task-title"></h2></div><span id="task-status" class="badge"></span></div><p id="objective" class="objective"></p><div class="handoff"><span id="caller"></span><i data-lucide="arrow-right"></i><span id="assigned-agent"></span><i data-lucide="arrow-right"></i><span>结果验收</span></div><dl class="metadata" id="metadata"></dl><div id="ticket-controls"></div><div class="tabs" role="tablist"><button data-tab="timeline" class="selected" role="tab">执行记录</button><button data-tab="result" role="tab">返回结果</button><button data-tab="acceptance" role="tab">验收</button></div><div id="tab-content"></div></template>
 </body></html>

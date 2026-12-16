@@ -5,10 +5,12 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { TicketStore } from './ticket-store.mjs';
 import { sanitize } from './trace-store.mjs';
+import { registeredAdapters } from './agent-adapters.mjs';
 
 export function startRuntime(directory, env = process.env, exitWhenIdle = false) {
   const workers = Number(env.DSH_MAX_WORKERS || 1);
   if (!Number.isInteger(workers) || workers < 1 || workers > 4) throw new Error('DSH_MAX_WORKERS must be 1..4.');
+  const registry = registeredAdapters(env);
   const store = new TicketStore(directory);
   if (!store.acquireRuntime(workers)) { store.close(); return null; }
   let closed = false;
@@ -18,7 +20,7 @@ export function startRuntime(directory, env = process.env, exitWhenIdle = false)
       store.heartbeat(workers);
       store.recover();
       for (let slot = 0; slot < workers; slot++) {
-        const assignment = store.claim(workers);
+        const assignment = store.claim(workers, registry);
         if (!assignment) break;
         const log = fs.openSync(path.join(store.directory, 'executor.log'), 'a');
         try {

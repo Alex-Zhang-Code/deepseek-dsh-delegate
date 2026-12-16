@@ -55,7 +55,9 @@ Use structured JSON writes and never store credentials in checkpoints. Keep
 machine-local state out of Git. Resume only the current task; an old checkpoint
 does not authorize reviving an unrelated previous objective.
 
-Check recorded runs before creating replacements. A last-known working state
+Check recorded runs before creating replacements.
+Use `get_agent_coordination` when available for pending acceptance, blockers,
+and recovery of existing work. A last-known working state
 does not prove a worker is still alive; inspect the actual process/session and
 side effects before deciding what to do. If a run completed, inspect its result
 and independently verify the criteria. Record the verdict and evidence using

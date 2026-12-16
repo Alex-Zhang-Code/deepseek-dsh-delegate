@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { TicketStore } from './ticket-store.mjs';
-import { executeTask, failureResult } from './task-runner.mjs';
+import { failureResult } from './task-runner.mjs';
+import { executeWithAdapter } from './agent-adapters.mjs';
 import { createTrace, sanitize } from './trace-store.mjs';
 
 const { values } = parseArgs({ options: { directory: { type: 'string' }, assignment: { type: 'string' } } });
@@ -20,7 +21,7 @@ try {
   pulse = setInterval(check, 150);
   process.once('SIGTERM', () => controller.abort());
   process.once('SIGINT', () => controller.abort());
-  const { result } = await executeTask(task, { ...store.executionOptions(ticket.id), signal: controller.signal, trace,
+  const { result } = await executeWithAdapter(task, { ...store.executionOptions(ticket.id), signal: controller.signal, trace,
     env: { DSH_TRACE_DIR: store.directory } });
   store.finish(id, result);
 } catch (error) {

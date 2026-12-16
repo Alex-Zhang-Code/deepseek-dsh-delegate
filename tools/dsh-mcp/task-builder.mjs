@@ -6,7 +6,7 @@ export const builderSchema = {
   required: ['task_id', 'objective', 'working_directory', 'acceptance_criteria'],
   properties: {
     ...Object.fromEntries(['task_id', 'objective', 'working_directory', 'mode', 'allowed_paths',
-      'forbidden_actions', 'context', 'acceptance_criteria', 'timeout_seconds', 'session_id', 'metadata']
+      'forbidden_actions', 'context', 'acceptance_criteria', 'timeout_seconds', 'session_id', 'metadata', 'adapter_id']
       .map(key => [key, taskSchema.properties[key]])),
     output_format: { enum: ['text', 'markdown', 'json'], default: 'markdown' },
     output_requirements: { type: 'array', items: { type: 'string', minLength: 1 } },

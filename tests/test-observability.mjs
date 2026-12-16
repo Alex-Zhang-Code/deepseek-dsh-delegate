@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { executeTask, root, validateResult } from '../tools/dsh-mcp/task-runner.mjs';
 import { listRuns, readRun, recordVerification, exportLangfuse, createTrace } from '../tools/dsh-mcp/trace-store.mjs';
 import { createDashboard } from '../tools/dsh-mcp/dashboard.mjs';
@@ -92,7 +93,7 @@ test('localhost dashboard serves runs, prevents foreign requests and records evi
   const address = await listen();
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${address.port}`;
-  assert.match(await (await fetch(base)).text(), /DSH/);
+  assert.match(await (await fetch(base)).text(), /Agent 工作台/);
   assert.equal((await (await fetch(`${base}/api/runs`)).json()).runs.length, 1);
   assert.equal((await fetch(`${base}/api/runs`, { headers: { Origin: 'https://example.com' } })).status, 403);
   assert.equal((await fetch(`${base}/.git/config`)).status, 404);
@@ -102,6 +103,46 @@ test('localhost dashboard serves runs, prevents foreign requests and records evi
     body: JSON.stringify({ verdict: 'passed', reviewer: 'tester', evidence: ['Inspected test fixture.'] }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).verdict, 'passed');
+});
+
+test('workbench isolates read-only memories and remains usable when Engram is absent', async t => {
+  const { directory } = setup(t);
+  const memory = path.join(directory, 'engram.db');
+  const { listen, server } = createDashboard({ directory, memory, port: 0 });
+  const base = 'http://127.0.0.1:' + (await listen()).port;
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = base + '/api/memories';
+  assert.equal((await fetch(url)).status, 503);
+  assert.equal(fs.existsSync(memory), false);
+  assert.equal((await fetch(base + '/api/history')).status, 200);
+  assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+  assert.equal((await fetch(url, { headers: { Origin: 'https://example.org' } })).status, 403);
+  const db = new DatabaseSync(memory);
+  db.exec(`CREATE TABLE observations(id INTEGER PRIMARY KEY,project,scope,type,title,content,updated_at,
+      deleted_at,superseded_by_sync_id,expires_at,session_id);
+    CREATE TABLE sessions(id, project, summary, started_at, ended_at);
+    INSERT INTO sessions VALUES ('one','alpha','summary text','2026-01-01',NULL);
+    INSERT INTO observations VALUES (1,'alpha','project','decision','alpha','测试100% Bearer example','2026-01-02',NULL,NULL,NULL,NULL),
+      (2,'beta','project','discovery','beta','测试','2026-01-03',NULL,NULL,NULL,NULL),
+      (3,NULL,'global','manual','any','all','2026-01-04',NULL,NULL,NULL,NULL),
+      (4,'alpha','project','manual','hidden','deleted','2026-01-05','2026-01-05',NULL,NULL,NULL),
+      (5,'alpha','project','manual','hidden','superseded','2026-01-06',NULL,'other',NULL,NULL),
+      (6,'alpha','project','manual','hidden','expired','2026-01-07',NULL,NULL,'2000-01-01',NULL),
+      (7,'alpha','personal','manual','private','personal','2026-01-08',NULL,NULL,NULL,NULL);`);
+  db.close();
+  const before = fs.readFileSync(memory);
+  const query = async args => (await fetch(url + '?' + new URLSearchParams(args))).json();
+  const data = await query({});
+  assert.deepEqual(data.projects, ['alpha','beta']);
+  assert.equal(data.total, 4);
+  const scoped = await query({ project: 'alpha', q: '测试', key: 'o-2' });
+  assert.equal(scoped.total, 1);
+  assert.equal(scoped.content, '测试100% Bearer [REDACTED]');
+  assert.equal((await query({ kind: 'summary' })).content, 'summary text');
+  assert.equal((await query({ kind: 'global' })).content, 'all');
+  assert.equal((await query({ q: '%' })).total, 1);
+  assert.equal((await query({ project: 'missing', key: 'o-2' })).content, '');
+  assert.deepEqual(fs.readFileSync(memory), before);
 });
 
 test('Langfuse interface emits OTLP with metadata only and explicit authentication', async t => {

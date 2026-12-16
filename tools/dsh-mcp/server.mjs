@@ -9,6 +9,8 @@ import { TicketStore } from './ticket-store.mjs';
 import { submitTicket, ensureRuntime, verifyRun, waitForDelegation } from './ticket-service.mjs';
 import { ControllerStore, workflowSchema } from './controller-store.mjs';
 import { submitWorkflow } from './controller.mjs';
+import { coordinationStatus, resumeCoordination, workflowProgress } from './coordination.mjs';
+import { registeredAdapters } from './agent-adapters.mjs';
 
 const ticketIdSchema = { type: 'object', additionalProperties: false, required: ['ticket_id'],
   properties: { ticket_id: { type: 'string', minLength: 1 } } };
@@ -35,6 +37,15 @@ const workflowTools = [
   ['submit_deepseek_workflow', 'Start an explicitly authorized bounded read-only workflow. DSH plans in the background; worker acceptance and final acceptance remain with the caller. No automatic retry.', workflowSchema],
   ['get_deepseek_workflow', 'Read workflow rounds, child ticket IDs, limits and events.', { type: 'object', additionalProperties: false, required: ['workflow_id'], properties: { workflow_id: { type: 'string' } } }],
   ['list_deepseek_workflows', 'List saved workflows and background controller health.', { type: 'object', additionalProperties: false }],
+  ['get_agent_coordination', 'Inspect unresolved tickets, workflow blockers, acceptance reminders, and recovery availability. Use on session resume. initiator_id is an optional attribution filter.', {
+    type: 'object', additionalProperties: false, properties: { initiator_id: { type: 'string', minLength: 1 } },
+  }],
+  ['list_agent_adapters', 'List local adapter IDs selectable by callers. Registered modules are configured by the operator.', {
+    type: 'object', additionalProperties: false,
+  }],
+  ['resume_agent_coordination', 'Restart a stopped service for existing work without resubmitting or retrying assignments.', {
+    type: 'object', additionalProperties: false, required: ['service'], properties: { service: { enum: ['executor', 'controller'] } },
+  }],
   ['cancel_deepseek_workflow', 'Stop planning and request cancellation of this workflow children.', { type: 'object', additionalProperties: false, required: ['workflow_id'], properties: { workflow_id: { type: 'string' } } }],
   ['verify_deepseek_workflow', 'Record final independent acceptance against the latest workflow revision.', {
     type: 'object', additionalProperties: false, required: ['workflow_id', 'revision', 'verdict', 'reviewer', 'evidence'],
@@ -43,6 +54,13 @@ const workflowTools = [
   }],
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema,
   annotations: { readOnlyHint: /^(get|list)_/.test(name), destructiveHint: name.startsWith('cancel_'), openWorldHint: name.startsWith('submit_') } }));
+const aliases = new Map([
+  ['submit_agent_task', 'submit_deepseek_task'], ['get_agent_task', 'get_deepseek_task'],
+  ['verify_agent_task', 'verify_deepseek_task'], ['submit_agent_workflow', 'submit_deepseek_workflow'],
+  ['get_agent_workflow', 'get_deepseek_workflow'], ['verify_agent_workflow', 'verify_deepseek_workflow'],
+]);
+const agentTools = [...aliases].map(([name, original]) =>
+  ({ ...[...ticketTools, ...workflowTools].find(tool => tool.name === original), name }));
 
 const server = new Server({ name: 'deepseek-dsh', version: '1.0.0' }, { capabilities: { tools: {} } });
 const shutdownController = new AbortController();
@@ -65,18 +83,25 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [{
     reviewer: { type: 'string', minLength: 1 }, evidence: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
   } },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-}, ...ticketTools, ...workflowTools] }));
+}, ...ticketTools, ...workflowTools, ...agentTools] }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-  if (workflowTools.some(tool => tool.name === request.params.name)) {
-    const name = request.params.name, args = request.params.arguments || {};
+  const name = aliases.get(request.params.name) ?? request.params.name;
+  if (workflowTools.some(tool => tool.name === name)) {
+    const args = request.params.arguments || {};
     try {
       let reply;
       if (name === 'submit_deepseek_workflow') reply = await submitWorkflow(args);
+      else if (name === 'list_agent_adapters') reply = { adapter_contract_version: 1, adapter_ids: [...registeredAdapters().keys()] };
       else {
         const store = new ControllerStore();
         try {
-          if (name === 'get_deepseek_workflow') reply = store.workflow(args.workflow_id);
+          if (name === 'get_deepseek_workflow') {
+            const workflow = store.workflow(args.workflow_id);
+            reply = { ...workflow, progress: workflowProgress(store, workflow) };
+          }
+          if (name === 'get_agent_coordination') reply = coordinationStatus(store, args.initiator_id);
+          if (name === 'resume_agent_coordination') reply = await resumeCoordination(store, args.service);
           if (name === 'list_deepseek_workflows') reply = { workflows: store.workflows(), controller: store.controllerHealth() };
           if (name === 'cancel_deepseek_workflow') reply = store.cancelWorkflow(args.workflow_id);
           if (name === 'verify_deepseek_workflow') reply = store.verifyWorkflow(args.workflow_id, args.revision,
@@ -86,16 +111,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       return { content: [{ type: 'text', text: JSON.stringify(sanitize(reply)) }] };
     } catch (error) { throw new McpError(ErrorCode.InvalidParams, sanitize(error.message)); }
   }
-  if (request.params.name === 'record_deepseek_verification') {
+  if (name === 'record_deepseek_verification') {
     try {
       const { run_id, ...verification } = request.params.arguments || {};
       const acceptance = verifyRun(traceDirectory(), run_id, verification);
       return { content: [{ type: 'text', text: JSON.stringify(acceptance) }] };
     } catch (error) { throw new McpError(ErrorCode.InvalidParams, redact(error.message)); }
   }
-  if (ticketTools.some(tool => tool.name === request.params.name)) {
+  if (ticketTools.some(tool => tool.name === name)) {
     try {
-      const name = request.params.name, args = request.params.arguments || {};
+      const args = request.params.arguments || {};
       let reply;
       if (name === 'build_deepseek_task') reply = buildTask(args);
       else if (name === 'submit_deepseek_task') reply = await submitTicket(buildTask(args));
@@ -115,7 +140,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       return { content: [{ type: 'text', text: JSON.stringify(redact(reply)) }] };
     } catch (error) { throw new McpError(ErrorCode.InvalidParams, redact(error.message)); }
   }
-  if (request.params.name !== 'delegate_to_deepseek') {
+  if (name !== 'delegate_to_deepseek') {
     throw new McpError(ErrorCode.InvalidParams, 'Unknown tool.');
   }
   const signal = AbortSignal.any([extra.signal, shutdownController.signal]);

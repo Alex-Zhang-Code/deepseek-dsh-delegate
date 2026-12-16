@@ -57,6 +57,10 @@ MCP tools after restarting the MCP client:
   and nonempty evidence.
 
 The dashboard shows workflows, round links, limits and controller health.
+The workflow detail includes a task tree with planning and acceptance dependency
+links. The pending-actions panel shows blockers and service recovery controls.
+See [agent integration](agent-integration.md) for the MCP recovery query and
+configurable worker and planner adapters.
 Select a workflow, then a Worker to inspect evidence and record normal Ticket
 acceptance. Once current workers pass, the controller automatically plans again.
 The proposed final summary has a separate acceptance form. Planner acceptance

@@ -20,7 +20,8 @@ export async function ensureRuntime(directory = traceDirectory(), env = process.
       const args = [fileURLToPath(new URL('./runtime.mjs', import.meta.url)), '--directory', directory];
       if (idleExit) args.push('--exit-when-idle');
       child = spawn(process.execPath, args, {
-        env, detached: true, windowsHide: true, stdio: ['ignore', log, log],
+        env: { ...env, DSH_MAX_WORKERS: env.DSH_MAX_WORKERS || String(health.workers ?? 1) },
+        detached: true, windowsHide: true, stdio: ['ignore', log, log],
       });
       child.on('error', error => { launchError = error; }); child.unref();
     } finally { fs.closeSync(log); }
@@ -94,7 +95,7 @@ export async function waitForDelegation(input, { signal, env = process.env, exec
       if (Date.now() >= nextHealthCheck) {
         if (!store.health().alive) {
           store.recover();
-          if (!assignment && current.status === 'submitted' && !store.health().pid) {
+          if (!assignment && current.status === 'submitted' && store.health().state === 'offline') {
             await ensureRuntime(directory, env, source === 'cli');
           } else if (!processAlive(assignment?.pid)) {
             return failureResult(task, 'launch', 'EXECUTOR_UNAVAILABLE', `Executor is offline. Inspect ticket ${ticket.id} before retrying.`, 3);
